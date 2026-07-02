@@ -232,7 +232,105 @@ impl OpCode {
                 }
                 Ok(())
             }
+            OpCode::OpCheckMultiSig | OpCode::OpCheckMultiSigVerify => {
+                let parse_num = |v: &[u8]| -> i32 {
+                    if v.is_empty() { return 0; }
+                    let mut res = 0;
+                    for (i, &b) in v.iter().enumerate() {
+                        if i < 3 { res |= (b as i32) << (8 * i); }
+                        else if i == 3 { res |= ((b & 0x7f) as i32) << 24; if b & 0x80 != 0 { res = -res; } }
+                    }
+                    if v.len() < 4 && v.last().unwrap() & 0x80 != 0 {
+                        res &= !(0x80 << (8 * (v.len() - 1)));
+                        res = -res;
+                    }
+                    res
+                };
 
+                if context.stack.is_empty() { return Err("OP_CHECKMULTISIG requires parameters".to_string()); }
+                let m_bytes = context.stack.pop().unwrap();
+                let m = parse_num(&m_bytes);
+                if m < 0 || m > 20 { return Err("Invalid M in OP_CHECKMULTISIG".to_string()); }
+
+                let mut pubkeys = Vec::new();
+                for _ in 0..m {
+                    if context.stack.is_empty() { return Err("Missing pubkeys in OP_CHECKMULTISIG".to_string()); }
+                    pubkeys.push(context.stack.pop().unwrap());
+                }
+
+                if context.stack.is_empty() { return Err("Missing N in OP_CHECKMULTISIG".to_string()); }
+                let n_bytes = context.stack.pop().unwrap();
+                let n = parse_num(&n_bytes);
+                if n < 0 || n > m { return Err("Invalid N in OP_CHECKMULTISIG".to_string()); }
+
+                let mut signatures = Vec::new();
+                for _ in 0..n {
+                    if context.stack.is_empty() { return Err("Missing signatures in OP_CHECKMULTISIG".to_string()); }
+                    signatures.push(context.stack.pop().unwrap());
+                }
+
+                if context.stack.is_empty() { return Err("Missing dummy value in OP_CHECKMULTISIG".to_string()); }
+                let dummy = context.stack.pop().unwrap(); // Dummy value (OP_0)
+                if !dummy.is_empty() {
+                    return Err("BIP 147: dummy value must be empty".to_string());
+                }
+
+
+                
+                use secp256k1::{Secp256k1, Message, ecdsa::Signature, PublicKey};
+                let secp = Secp256k1::verification_only();
+
+                let mut pubkey_idx = 0;
+                let mut sig_idx = 0;
+
+                while sig_idx < n as usize && pubkey_idx < m as usize {
+                    let sig_bytes = &signatures[sig_idx];
+                    let pubkey_bytes = &pubkeys[pubkey_idx];
+
+                    if sig_bytes.is_empty() {
+                        // Empty signature always fails
+                        pubkey_idx += 1;
+                        continue;
+                    }
+
+                    let hash_type = *sig_bytes.last().unwrap() as u32;
+                    let der_sig = &sig_bytes[..sig_bytes.len() - 1];
+
+                    let hash = context.tx.signature_hash(context.input_index, &context.script_code, hash_type);
+                    
+                    let is_valid = match (PublicKey::from_slice(pubkey_bytes), Signature::from_der(der_sig)) {
+                        (Ok(pk), Ok(sig)) => {
+                            let msg = Message::from_digest(hash);
+                            secp.verify_ecdsa(msg, &sig, &pk).is_ok()
+                        }
+                        _ => false,
+                    };
+
+                    if is_valid {
+                        sig_idx += 1;
+                        pubkey_idx += 1;
+                    } else {
+                        pubkey_idx += 1;
+                    }
+                }
+
+                if sig_idx == n as usize {
+                    // All signatures verified successfully
+                    if self == &OpCode::OpCheckMultiSigVerify {
+                        // VERIFY implies no push, just continue
+                    } else {
+                        context.stack.push(vec![1]); // True
+                    }
+                } else {
+                    if self == &OpCode::OpCheckMultiSigVerify {
+                        return Err("OP_CHECKMULTISIGVERIFY failed".to_string());
+                    } else {
+                        context.stack.push(vec![]); // False
+                    }
+                }
+                
+                Ok(())
+            }
             _ => Err(format!("Opcode {:?} not implemented yet", self)),
         }
     }
@@ -425,6 +523,8 @@ pub fn parse_script(script: &[u8]) -> Vec<Instruction> {
 
 use primitives::transaction::TxMessage as Transaction;
 
+use crate::OpCode::OpCheckMultiSig;
+
 pub struct ExecutionContext {
     pub stack: Vec<Vec<u8>>,
     pub alt_stack: Vec<Vec<u8>>,
@@ -461,7 +561,7 @@ mod vm_tests {
         // This test proves that the minimal opcodes implemented (DUP, HASH160, EQUALVERIFY, CHECKSIG)
         // are sufficient to fully accept and validate a standard P2PKH transaction script.
         let secp = Secp256k1::new();
-        let secret_key = SecretKey::from_slice(&[0xcd; 32]).expect("32 bytes");
+        let secret_key = SecretKey::from_byte_array([0xcd; 32]).expect("32 bytes");
         let public_key = secp256k1::PublicKey::from_secret_key(&secp, &secret_key);
         let pubkey_bytes = public_key.serialize().to_vec();
 
@@ -526,8 +626,8 @@ mod vm_tests {
     #[test]
     fn test_failed_p2pkh_wrong_signature() {
         let secp = Secp256k1::new();
-        let secret_key = SecretKey::from_slice(&[0xcd; 32]).expect("32 bytes");
-        let wrong_secret = SecretKey::from_slice(&[0xef; 32]).expect("32 bytes");
+        let secret_key = SecretKey::from_byte_array([0xcd; 32]).expect("32 bytes");
+        let wrong_secret = SecretKey::from_byte_array([0xef; 32]).expect("32 bytes");
         let public_key = secp256k1::PublicKey::from_secret_key(&secp, &secret_key);
         let pubkey_bytes = public_key.serialize().to_vec();
 
@@ -568,6 +668,63 @@ mod vm_tests {
 
         assert_eq!(context.stack.len(), 1);
         assert_eq!(context.stack[0], Vec::<u8>::new()); // OP_CHECKSIG pushes empty vec on failure
+    }
+
+    #[test]
+    fn test_minimal_multisig_execution() {
+        use secp256k1::{Secp256k1, Message};
+
+        // 1-of-2 multisig
+        let secret_key1 = secp256k1::SecretKey::from_byte_array([0x11; 32]).unwrap();
+        let secret_key2 = secp256k1::SecretKey::from_byte_array([0x22; 32]).unwrap();
+        let secp = Secp256k1::new();
+        let pubkey1 = secp256k1::PublicKey::from_secret_key(&secp, &secret_key1).serialize().to_vec();
+        let pubkey2 = secp256k1::PublicKey::from_secret_key(&secp, &secret_key2).serialize().to_vec();
+
+        let tx = Transaction {
+            version: 1,
+            tx_in: vec![TxIn { prev_txid: Outpoint { hash: [0u8; 32], index: 0 }, script_sig: vec![], sequence: 0xffffffff }],
+            tx_out: vec![],
+            tx_witness: None,
+            lock_time: 0,
+            flag: 0,
+        };
+
+        // script_code: OP_1 <pubkey1> <pubkey2> OP_2 OP_CHECKMULTISIG
+        let mut script_code = vec![0x51]; // OP_1
+        script_code.push(pubkey1.len() as u8);
+        script_code.extend_from_slice(&pubkey1);
+        script_code.push(pubkey2.len() as u8);
+        script_code.extend_from_slice(&pubkey2);
+        script_code.push(0x52); // OP_2
+        script_code.push(0xae); // OP_CHECKMULTISIG
+
+        let hash = tx.signature_hash(0, &script_code, 1);
+        let msg = Message::from_digest(hash);
+        let sig1 = secp.sign_ecdsa(msg, &secret_key1);
+        
+        let mut sig1_der = sig1.serialize_der().to_vec();
+        sig1_der.push(1); // SIGHASH_ALL
+
+        let mut context = ExecutionContext::new(tx, 0, script_code);
+        
+        // Push scriptSig:
+        context.stack.push(vec![]); // OP_0 (dummy)
+        context.stack.push(sig1_der); // sig1
+
+        // Execute scriptPubKey equivalents:
+        context.stack.push(vec![1]); // N=1 (Number of signatures)
+        context.stack.push(pubkey1);
+        context.stack.push(pubkey2);
+        context.stack.push(vec![2]); // M=2 (Number of public keys)
+
+        // Run OP_CHECKMULTISIG
+        let op = OpCode::OpCheckMultiSig;
+        let result = op.execute(&mut context);
+        assert!(result.is_ok());
+        
+        // Should push true
+        assert_eq!(context.stack.pop(), Some(vec![1]));
     }
 }
 
