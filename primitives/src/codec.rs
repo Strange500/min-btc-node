@@ -83,75 +83,17 @@ pub fn write_varint(writer: &mut impl Write, value: u64) -> io::Result<()> {
 
 /// Decodes a Base58 string (like a Bitcoin address) into raw bytes.
 pub fn decode_base58(s: &str) -> Option<Vec<u8>> {
-    let alphabet = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    let mut result = vec![0u8; s.len() * 733 / 1000 + 1];
-    let mut leading_zeros = 0;
-    let mut zeros_done = false;
-    for &ch in s.as_bytes() {
-        if ch == b'1' && !zeros_done {
-            leading_zeros += 1;
-            continue;
-        }
-        zeros_done = true;
-        let mut val = alphabet.iter().position(|&c| c == ch)? as u32;
-        for byte in result.iter_mut().rev() {
-            let num = (*byte as u32) * 58 + val;
-            *byte = (num & 0xff) as u8;
-            val = num >> 8;
-        }
-    }
-    let start = result.iter().position(|&x| x != 0).unwrap_or(result.len());
-    let mut decoded = vec![0u8; leading_zeros];
-    decoded.extend_from_slice(&result[start..]);
-    Some(decoded)
+    bs58::decode(s).into_vec().ok()
 }
 
 /// Encodes raw bytes into a Base58 string.
 pub fn encode_base58(data: &[u8]) -> String {
-    let alphabet = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    let mut zeros = 0;
-    while zeros < data.len() && data[zeros] == 0 {
-        zeros += 1;
-    }
-    
-    let mut result = Vec::new();
-    let mut payload = data.to_vec();
-    
-    while !payload.is_empty() {
-        let mut rem = 0;
-        let mut new_payload = Vec::new();
-        for &byte in &payload {
-            let acc = (rem << 8) | (byte as usize);
-            let quo = acc / 58;
-            rem = acc % 58;
-            if !new_payload.is_empty() || quo != 0 {
-                new_payload.push(quo as u8);
-            }
-        }
-        result.push(alphabet[rem]);
-        payload = new_payload;
-    }
-    
-    for _ in 0..zeros {
-        result.push(alphabet[0]);
-    }
-    
-    result.reverse();
-    String::from_utf8(result).unwrap()
+    bs58::encode(data).into_string()
 }
-
-use sha2::{Sha256, Digest};
 
 /// Encodes a payload into a Base58Check string with a version byte.
 pub fn encode_base58check(version: u8, payload: &[u8]) -> String {
-    let mut data = vec![version];
-    data.extend_from_slice(payload);
-    
-    let hash1 = Sha256::digest(&data);
-    let hash2 = Sha256::digest(&hash1);
-    
-    data.extend_from_slice(&hash2[0..4]);
-    encode_base58(&data)
+    bs58::encode(payload).with_check_version(version).into_string()
 }
 
 /// Attempts to parse a standard Bitcoin address from a locking script.

@@ -6,11 +6,7 @@
 //! a peer should take.
 
 use std::io::{self, Read};
-use std::time::{SystemTime, UNIX_EPOCH};
-use sha2::{Sha256, Digest};
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
 
 use primitives::messages::{BlockHeader, BlockMessage, GetDataMessage, GetHeadersMessage, HeadersMessage, InvMessage, TxMessage, VersionMessage};
 use primitives::network::{Network, PROTOCOL_VERSION};
