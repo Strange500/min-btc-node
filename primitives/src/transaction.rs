@@ -104,6 +104,12 @@ impl TxMessage {
     }
 
     /// Encodes the transaction in legacy format (no witness data) for SIGHASH calculation
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        self.encode_legacy(&mut buf);
+        buf
+    }
+
     pub fn encode_legacy(&self, buf: &mut Vec<u8>) {
         buf.extend_from_slice(&self.version.to_le_bytes());
         let _ = write_varint(buf, self.tx_in.len() as u64);

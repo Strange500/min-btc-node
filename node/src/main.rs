@@ -14,6 +14,7 @@
 
 
 
+mod chain;
 mod protocol;
 mod tui;
 
@@ -133,9 +134,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     
-    match protocol::load_headers() {
+    match crate::chain::CHAIN_STATE.lock().unwrap().load_headers() {
         Ok(count) if count > 0 => {
-            let chain = protocol::CHAIN_STATE.lock().unwrap();
+            let chain = crate::chain::CHAIN_STATE.lock().unwrap();
             info!("💾 {} en-têtes chargés depuis le disque. Reprise au bloc {}", count, chain.best_block_height);
         }
         Ok(_) => info!("💾 Aucun en-tête trouvé, on part de zéro !"),
@@ -307,14 +308,14 @@ async fn handle_peer_actions(
                 stream.write_all(&reply.encode(network)).await?;
             }
             protocol::PeerAction::UpdateTargetHeight(height) => {
-                let mut chain = protocol::CHAIN_STATE.lock().unwrap();
+                let mut chain = crate::chain::CHAIN_STATE.lock().unwrap();
                 if height > chain.target_height {
                     chain.target_height = height;
                 }
             }
             protocol::PeerAction::SaveHeaders(headers) => {
                 let headers_len = headers.len();
-                let added = tokio::task::spawn_blocking(move || protocol::save_new_headers(&headers)).await??;
+                let added = tokio::task::spawn_blocking(move || crate::chain::CHAIN_STATE.lock().unwrap().save_new_headers(&headers)).await??;
 
                 if guard.is_sync_node && added > 0 && headers_len == 2000 {
                     sleep(Duration::from_millis(50)).await;
@@ -330,6 +331,14 @@ async fn handle_peer_actions(
                 } else if !guard.is_sync_node {
                     tui::update_peer(peer_idx, target_peer.to_string(), "Standby 🎧".to_string());
                     info!("🎧 {} est en Standby (Listener).", target_peer);
+                }
+            }
+            protocol::PeerAction::SaveBlock(block) => {
+                let hash_str = block.header.get_hash().iter().rev().map(|b| format!("{:02x}", b)).collect::<String>();
+                if let Err(e) = tokio::task::spawn_blocking(move || crate::chain::CHAIN_STATE.lock().unwrap().save_block(&block, network)).await? {
+                    error!("❌ Erreur lors de l'enregistrement du bloc : {}", e);
+                } else {
+                    info!("📦 Bloc {} sauvegardé !", hash_str);
                 }
             }
         }
@@ -351,28 +360,15 @@ async fn handle_peer_actions(
 ///
 /// Returns an error if writing to the stream fails.
 async fn request_headers(stream: &mut TcpStream, network: Network) -> Result<(), Box<dyn std::error::Error>> {
-    let locator_hash = get_locator_hash(network);
+    let locator_hash = crate::chain::CHAIN_STATE.lock().unwrap().get_locator_hash(network);
     let getheaders = MessageCommand::GetHeaders(primitives::messages::GetHeadersMessage::new(locator_hash));
     stream.write_all(&getheaders.encode(network)).await?;
     Ok(())
 }
 
-/// Retrieves the best known block hash to use as a locator.
-///
-/// If no blocks have been downloaded, returns the genesis block hash for the active network.
-///
-/// # Arguments
-///
-/// * `network` - The active Bitcoin network.
-///
-/// # Returns
-///
-/// A 32-byte array containing the double-SHA256 hash of the block.
-fn get_locator_hash(network: Network) -> [u8; 32] {
-    let state = crate::protocol::CHAIN_STATE.lock().unwrap();
-    if state.best_block_hash == [0u8; 32] {
-        network.genesis_hash()
-    } else {
-        state.best_block_hash
-    }
-}
+
+
+
+
+
+

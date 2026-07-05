@@ -12,109 +12,11 @@ use sha2::{Sha256, Digest};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
-use primitives::messages::{BlockHeader, GetDataMessage, GetHeadersMessage, HeadersMessage, InvMessage, TxMessage, VersionMessage};
+use primitives::messages::{BlockHeader, BlockMessage, GetDataMessage, GetHeadersMessage, HeadersMessage, InvMessage, TxMessage, VersionMessage};
 use primitives::network::{Network, PROTOCOL_VERSION};
 use primitives::transaction::double_sha256;
 
-/// Represents the global state of the downloaded blockchain.
-///
-/// This state is kept entirely in memory and is backed periodically to disk 
-/// via `headers.dat`. It tracks the best known block hash and the target height 
-/// of the chain.
-pub struct ChainState {
-    pub best_block_hash: [u8; 32],
-    pub best_block_height: u32,
-    pub target_height: u32,
-    pub header_cache: HashMap<[u8; 32], BlockHeader>,
-}
 
-/// Global thread-safe singleton representing the node's blockchain state.
-pub static CHAIN_STATE: LazyLock<Mutex<ChainState>> = LazyLock::new(|| {
-    Mutex::new(ChainState {
-        best_block_hash: [0u8; 32],
-        best_block_height: 0,
-        target_height: 0,
-        header_cache: HashMap::new(),
-    })
-});
-fn verify_block_header(header: &BlockHeader, prev_header: Option<&BlockHeader>) -> bool {
-    // Check proof of work
-    if !header.check_proof_of_work() {
-        return false;
-    }
-
-    // If there's a previous header, check the linkage
-    if let Some(prev) = prev_header
-        && header.prev_block != prev.get_hash() {
-            return false;
-        }
-
-    true
-}
-
-pub fn load_headers() -> io::Result<usize> {
-    let file = match std::fs::File::open("headers.dat") {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
-    };
-    let mut reader = io::BufReader::new(file);
-    
-    let mut state = CHAIN_STATE.lock().unwrap();
-    let mut loaded = 0;
-    
-    loop {
-        match BlockHeader::read_from_disk(&mut reader) {
-            Ok(header) => {
-                let hash = header.get_hash();
-                state.header_cache.insert(hash, header);
-                state.best_block_hash = hash;
-                loaded += 1;
-            }
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e),
-        }
-    }
-    
-    state.best_block_height = loaded;
-    Ok(loaded as usize)
-}
-
-pub fn save_new_headers(headers: &[BlockHeader]) -> io::Result<usize> {
-    let mut state = CHAIN_STATE.lock().unwrap();
-    let mut added = 0;
-    
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("headers.dat")?;
-    let mut writer = io::BufWriter::new(file);
-
-    // verify and save the new headers to the chain state
-    for header in headers {
-        let hash = header.get_hash();
-        if state.header_cache.contains_key(&hash) {
-            continue;
-        }
-
-        let prev_header = state.header_cache.get(&header.prev_block);
-        if !verify_block_header(header, prev_header) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid block header"));
-        }
-        
-        header.write_to_disk(&mut writer)?;
-        
-        state.header_cache.insert(hash, header.clone());
-        state.best_block_hash = hash;
-        state.best_block_height += 1;
-        added += 1;
-    }
-    
-    use std::io::Write;
-    writer.flush()?;
-    
-    Ok(added)
-}
 
 
 /// The core wrapper for all incoming and outgoing P2P messages.
@@ -132,6 +34,7 @@ pub enum MessageCommand {
     GetHeaders(GetHeadersMessage),
     Header(HeadersMessage),
     GetData(GetDataMessage),
+    Block(BlockMessage),
     Unknown(String),
 }
 
@@ -148,6 +51,8 @@ pub enum PeerAction {
     UpdateTargetHeight(u32),
     /// Suggest that this peer should take over the Sync Node role.
     TryBecomeSyncNode,
+    /// Save a block to disk.
+    SaveBlock(BlockMessage),
 }
 
 impl MessageCommand {
@@ -162,6 +67,7 @@ impl MessageCommand {
             MessageCommand::Inv(_) => "inv",
             MessageCommand::Header(_) => "headers",
             MessageCommand::Tx(_) => "tx",
+            MessageCommand::Block(_) => "block",
             MessageCommand::Unknown(_) => "unknown",
         }
     }
@@ -173,6 +79,9 @@ impl MessageCommand {
             MessageCommand::Pong(nonce) | MessageCommand::Ping(nonce) => writer.write_all(&nonce.to_le_bytes()),
             MessageCommand::GetHeaders(msg) => msg.write(writer),
             MessageCommand::GetData(msg) => msg.write(writer),
+            MessageCommand::Tx(msg) => writer.write_all(&msg.encode()),
+            MessageCommand::Block(msg) => msg.write_to_disk(writer),
+            MessageCommand::Unknown(_) => Ok(()),
             _ => Ok(()),
         }
     }
@@ -204,6 +113,16 @@ impl MessageCommand {
             MessageCommand::Header(mut msg) => {
                 let headers = std::mem::take(&mut msg.headers);
                 if !headers.is_empty() {
+                    let mut inventory = Vec::new();
+                    for header in &headers {
+                        inventory.push(primitives::messages::InventoryVector {
+                            inv_type: primitives::messages::ObjectType::MsgBlock,
+                            hash: header.get_hash(),
+                        });
+                    }
+                    actions.push(PeerAction::Reply(MessageCommand::GetData(primitives::messages::GetDataMessage {
+                        inventory,
+                    })));
                     actions.push(PeerAction::SaveHeaders(headers));
                 }
             }
@@ -213,6 +132,9 @@ impl MessageCommand {
             MessageCommand::Tx(msg) => {
                 let tx_str = format!("{}", MessageCommand::Tx(msg));
                 crate::tui::add_tx(tx_str);
+            }
+            MessageCommand::Block(block) => {
+                actions.push(PeerAction::SaveBlock(block));
             }
             _ => {}
         }
@@ -346,7 +268,7 @@ impl std::fmt::Display for MessageCommand {
                         if i == 2 || i == tx_out_count - 1 {
                             write!(f, "    {}. {:.8} BTC -> To: {}", i + 1, btc, addr)?;
                         } else {
-                            writeln!(f, "    {}. {:.8} BTC -> To: {}", i + 1, btc, addr)?;
+                            write!(f, "    {}. {:.8} BTC -> To: {}", i + 1, btc, addr)?;
                         }
                     }
                     if tx_out_count > 3 {
@@ -383,38 +305,47 @@ impl std::fmt::Display for MessageCommand {
                     write!(f, "HEADERS\n  Count: {}\n  [... {} headers omitted for brevity ...]", count, count)
                 }
             }
+            MessageCommand::Block(msg) => write!(f, "BLOCK: {}", msg.header.get_hash().iter().rev().map(|b| format!("{:02x}", b)).collect::<String>()),
         }
     }
 }
 
 impl MessageCommand {
     fn decipher(command: &str, payload: &[u8]) -> io::Result<MessageCommand> {
-        let mut reader = io::Cursor::new(payload);
+        let mut cursor = io::Cursor::new(payload);
         match command {
             "ping" => {
                 let mut buf = [0u8; 8];
-                reader.read_exact(&mut buf)?;
+                cursor.read_exact(&mut buf)?;
                 Ok(MessageCommand::Ping(u64::from_le_bytes(buf)))
             }
             "pong" => {
                 let mut buf = [0u8; 8];
-                reader.read_exact(&mut buf)?;
+                cursor.read_exact(&mut buf)?;
                 Ok(MessageCommand::Pong(u64::from_le_bytes(buf)))
             }
             "version" => {
-                let version_msg = VersionMessage::read(&mut reader)?;
+                let version_msg = VersionMessage::read(&mut cursor)?;
                 Ok(MessageCommand::Version(version_msg))
             }
             "inv" => {
-                let inv_msg = InvMessage::read(&mut reader)?;
+                let inv_msg = InvMessage::read(&mut cursor)?;
                 Ok(MessageCommand::Inv(inv_msg))
             }
             "tx" => {
-                let tx_msg = TxMessage::read(&mut reader)?;
-                Ok(MessageCommand::Tx(tx_msg))
+                match TxMessage::read(&mut cursor) {
+                    Ok(tx) => Ok(MessageCommand::Tx(tx)),
+                    Err(e) => Err(e),
+                }
+            }
+            "block" => {
+                match BlockMessage::read(&mut cursor) {
+                    Ok(block) => Ok(MessageCommand::Block(block)),
+                    Err(e) => Err(e),
+                }
             }
             "headers" => {
-                let headers_msg = HeadersMessage::read(&mut reader)?;
+                let headers_msg = HeadersMessage::read(&mut cursor)?;
                 Ok(MessageCommand::Header(headers_msg))
             }
             "verack" => Ok(MessageCommand::Verack),

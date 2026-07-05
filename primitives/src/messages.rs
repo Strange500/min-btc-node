@@ -150,120 +150,7 @@ pub struct HeadersMessage {
     pub headers: Vec<BlockHeader>,
 }
 
-#[derive(Debug, Clone)]
-pub struct BlockHeader {
-    pub version: i32,
-    pub prev_block: [u8; 32],
-    pub merkle_root: [u8; 32],
-    pub timestamp: u32,
-    pub bits: u32,
-    pub nonce: u32,
-}
-
-impl BlockHeader {
-    pub fn read(reader: &mut impl Read) -> io::Result<Self> {
-        let mut buf4 = [0u8; 4];
-
-        reader.read_exact(&mut buf4)?;
-        let version = i32::from_le_bytes(buf4);
-        
-        let mut prev_block = [0u8; 32];
-        reader.read_exact(&mut prev_block)?;
-        
-        let mut merkle_root = [0u8; 32];
-        reader.read_exact(&mut merkle_root)?;
-        
-        reader.read_exact(&mut buf4)?;
-        let timestamp = u32::from_le_bytes(buf4);
-        
-        reader.read_exact(&mut buf4)?;
-        let bits = u32::from_le_bytes(buf4);
-        
-        reader.read_exact(&mut buf4)?;
-        let nonce = u32::from_le_bytes(buf4);
-        
-        let _ = read_varint(reader)?; // discard txn_count
-        
-        Ok(BlockHeader {
-            version,
-            prev_block,
-            merkle_root,
-            timestamp,
-            bits,
-            nonce,
-        })
-    }
-
-    pub fn read_from_disk(reader: &mut impl Read) -> io::Result<Self> {
-        let mut buf4 = [0u8; 4];
-
-        reader.read_exact(&mut buf4)?;
-        let version = i32::from_le_bytes(buf4);
-        
-        let mut prev_block = [0u8; 32];
-        reader.read_exact(&mut prev_block)?;
-        
-        let mut merkle_root = [0u8; 32];
-        reader.read_exact(&mut merkle_root)?;
-        
-        reader.read_exact(&mut buf4)?;
-        let timestamp = u32::from_le_bytes(buf4);
-        
-        reader.read_exact(&mut buf4)?;
-        let bits = u32::from_le_bytes(buf4);
-        
-        reader.read_exact(&mut buf4)?;
-        let nonce = u32::from_le_bytes(buf4);
-        
-        Ok(BlockHeader {
-            version,
-            prev_block,
-            merkle_root,
-            timestamp,
-            bits,
-            nonce,
-        })
-    }
-
-    pub fn as_bytes(&self) -> [u8; 80] {
-        let mut raw_header = [0u8; 80];
-        raw_header[0..4].copy_from_slice(&self.version.to_le_bytes());
-        raw_header[4..36].copy_from_slice(&self.prev_block);
-        raw_header[36..68].copy_from_slice(&self.merkle_root);
-        raw_header[68..72].copy_from_slice(&self.timestamp.to_le_bytes());
-        raw_header[72..76].copy_from_slice(&self.bits.to_le_bytes());
-        raw_header[76..80].copy_from_slice(&self.nonce.to_le_bytes());
-        raw_header
-    }
-
-    pub fn write_to_disk(&self, writer: &mut impl Write) -> io::Result<()> {
-        writer.write_all(&self.as_bytes())
-    }
-
-    pub fn get_hash(&self) -> [u8; 32] {
-        crate::transaction::double_sha256(&self.as_bytes())
-    }
-
-    pub fn get_target_bytes(&self) -> [u8; 32] {
-        let mut target = [0u8; 32];
-        let exponent = (self.bits >> 24) as usize;
-        let mantissa = self.bits & 0x00ff_ffff;
-        
-        if (3..=32).contains(&exponent) {
-            target[exponent - 1] = (mantissa >> 16) as u8;
-            target[exponent - 2] = (mantissa >> 8) as u8;
-            target[exponent - 3] = mantissa as u8;
-        }
-        target
-    }
-
-    pub fn check_proof_of_work(&self) -> bool {
-        let hash_le = self.get_hash();
-        let target = self.get_target_bytes();
-        
-        hash_le.iter().rev().le(target.iter().rev())
-    }
-}
+pub use crate::block::{BlockHeader, BlockMessage};
 
 impl HeadersMessage {
     pub fn read(reader: &mut impl Read) -> io::Result<Self> {
@@ -280,32 +167,6 @@ impl HeadersMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_proof_of_work_valid_huge_target() {
-        let header = BlockHeader {
-            version: 1,
-            prev_block: [0u8; 32],
-            merkle_root: [0u8; 32],
-            timestamp: 1234567890,
-            bits: 0x20ffffff, // Exponent 32, Mantissa 0xffffff -> unimaginably huge target
-            nonce: 0,
-        };
-        assert!(header.check_proof_of_work(), "PoW should be valid against a max target");
-    }
-
-    #[test]
-    fn test_proof_of_work_invalid_tiny_target() {
-        let header = BlockHeader {
-            version: 1,
-            prev_block: [0u8; 32],
-            merkle_root: [0u8; 32],
-            timestamp: 1234567890,
-            bits: 0x03000000, // Exponent 3, Mantissa 0 -> Target is 0
-            nonce: 0,
-        };
-        assert!(!header.check_proof_of_work(), "PoW should be invalid against a 0 target");
-    }
 
     #[test]
     fn test_inv_message_deserialization() {
@@ -427,20 +288,7 @@ mod tests {
         assert_eq!(witness[0].witness[0].witness_data, vec![0x55, 0x66]);
     }
 
-    #[test]
-    fn test_block_header_read() {
-        let mut payload = vec![0u8; 80];
-        payload[0..4].copy_from_slice(&2i32.to_le_bytes());
-        payload.push(0); // txn_count (varint 0)
-        let mut cursor = std::io::Cursor::new(payload);
-        let header = crate::messages::BlockHeader::read(&mut cursor).unwrap();
-        assert_eq!(header.version, 2);
-        assert_eq!(header.prev_block, [0u8; 32]);
-        assert_eq!(header.merkle_root, [0u8; 32]);
-        assert_eq!(header.timestamp, 0);
-        assert_eq!(header.bits, 0);
-        assert_eq!(header.nonce, 0);
-    }
+
 }
 #[derive(Debug, Clone)]
 pub struct InvMessage {

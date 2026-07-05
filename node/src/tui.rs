@@ -18,7 +18,7 @@ use ratatui::{
     Terminal,
 };
 use std::{io, time::Duration};
-use crate::protocol::CHAIN_STATE;
+use crate::chain::CHAIN_STATE;
 
 /// Holds the internal text buffers for the dashboard.
 ///
