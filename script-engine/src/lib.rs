@@ -136,6 +136,27 @@ pub enum OpCode {
 
 
 impl OpCode {
+    fn parse_numeric(data: &[u8]) -> i32 {
+        if data.is_empty() {
+            return 0;
+        }
+        let mut result = 0i32;
+        for (i, &byte) in data.iter().enumerate() {
+            if i < 3 {
+                result |= (byte as i32) << (8 * i);
+            } else if i == 3 {
+                result |= ((byte & 0x7f) as i32) << 24;
+                if byte & 0x80 != 0 {
+                    result = -result;
+                }
+            }
+        }
+        if data.len() < 4 && data.last().unwrap() & 0x80 != 0 {
+            result &= !(0x80 << (8 * (data.len() - 1)));
+            result = -result;
+        }
+        result
+    }
     pub fn execute(&self, context: &mut ExecutionContext) -> Result<(), String> {
         match self {
             OpCode::Op0 => {
@@ -194,6 +215,30 @@ impl OpCode {
                 if a != b {
                     return Err("OP_EQUALVERIFY failed".to_string());
                 }
+                Ok(())
+            }
+            OpCode::OpAdd => {
+                if context.stack.len() < 2 {
+                    return Err("Stack underflow on OP_ADD".to_string());
+                }
+                let a = OpCode::parse_numeric(&context.stack.pop().unwrap());
+                let b = OpCode::parse_numeric(&context.stack.pop().unwrap());
+                let sum = a + b;
+                let mut result = Vec::new();
+                if sum == 0 {
+                    result.push(0);
+                } else {
+                    let mut abs_sum = sum.abs() as u32;
+                    while abs_sum > 0 {
+                        result.push((abs_sum & 0xff) as u8);
+                        abs_sum >>= 8;
+                    }
+                    if sum < 0 {
+                        let len = result.len();
+                        result[ len - 1] |= 0x80; // Set sign bit
+                    }
+                }
+                context.stack.push(result);
                 Ok(())
             }
             OpCode::OpCheckSig => {
