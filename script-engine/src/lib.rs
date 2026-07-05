@@ -579,6 +579,9 @@ pub struct ExecutionContext {
     pub tx: Transaction,
     pub input_index: usize,
     pub script_code: Vec<u8>,
+    
+    // Flag to enable tracing
+    pub trace: bool,
 }
 
 impl ExecutionContext {
@@ -590,6 +593,7 @@ impl ExecutionContext {
             tx,
             input_index,
             script_code,
+            trace: false,
         }
     }
 }
@@ -600,6 +604,36 @@ mod vm_tests {
     use primitives::transaction::{TxMessage as Transaction, TxIn, TxOut, Outpoint};
     use secp256k1::{Secp256k1, SecretKey, Message};
     use sha2::{Sha256, Digest};
+
+    #[test]
+    fn test_block_399996_real_transaction() {
+        use primitives::messages::TxMessage as MsgTxMessage;
+        use std::io::Cursor;
+        let tx_hex = "0100000001e636e0d4ecdd9e530b8542ee29dc7bd0b3db59561d0a12e1e420e536bb22dc09010000006b483045022100b95ef71baebf456275693eca9d474ed13acbabe2ca94a4b42510f3a16f20b9ec022075a93a7064b60fe82887f2ba65f6e5280b277ffdbf15e83e1116ef2b51aeb229012102be8f7ea648d3522731589bca6aaade20fd6767910f77f1c7ae2c51d1048c2abcfeffffff02eb1a6002000000001976a914cb4f45b4ecfe54b25106a919237cf34ce193c1b988ac1d6ca351130000001976a91455ae51684c43435da751ac8d2173b2652eb6410588ac6f1a0600";
+        let tx_bytes = hex::decode(tx_hex).unwrap();
+        let tx = MsgTxMessage::read(&mut Cursor::new(tx_bytes)).unwrap();
+
+        let script_pubkey = {
+            let mut b = ScriptBuilder::new();
+            b = b.push_opcode(0x76); // OP_DUP
+            b = b.push_opcode(0xa9); // OP_HASH160
+            let hash = hex::decode("c6df807683c6a26f25eebf2add7017098a55cc8a").unwrap();
+            b = b.push_bytes(&hash);
+            b = b.push_opcode(0x88); // OP_EQUALVERIFY
+            b = b.push_opcode(0xac); // OP_CHECKSIG
+            b.script
+        };
+
+        let script_pubkey_inst = parse_script(&script_pubkey);
+        let script_sig_inst = parse_script(&tx.tx_in[0].script_sig);
+
+        let mut context = ExecutionContext::new(tx, 0, script_pubkey);
+        context.execute(&script_sig_inst).unwrap();
+        context.execute(&script_pubkey_inst).unwrap();
+
+        assert_eq!(context.stack.len(), 1);
+        assert_eq!(context.stack[0], vec![1]); // True
+    }
 
     #[test]
     fn test_minimal_p2pkh_execution() {
@@ -776,9 +810,22 @@ mod vm_tests {
 impl ExecutionContext {
     pub fn execute(&mut self, instructions: &[Instruction]) -> Result<(), String> {
         for inst in instructions {
+            if self.trace {
+                println!("--------------------------------------------------");
+                match inst {
+                    Instruction::Op(op) => println!("Executing: {:?}", op),
+                    Instruction::PushData(d) => println!("Executing: PUSH_BYTES {}", hex::encode(d)),
+                }
+                println!("Stack before: {:?}", self.stack.iter().map(hex::encode).collect::<Vec<_>>());
+            }
+
             match inst {
                 Instruction::Op(op) => op.execute(self)?,
                 Instruction::PushData(data) => self.stack.push(data.clone()),
+            }
+
+            if self.trace {
+                println!("Stack after: {:?}", self.stack.iter().map(hex::encode).collect::<Vec<_>>());
             }
         }
         Ok(())
@@ -787,6 +834,44 @@ impl ExecutionContext {
 
 
 
+
+#[derive(Default, Debug, Clone)]
+pub struct ScriptBuilder {
+    pub script: Vec<u8>,
+}
+
+impl ScriptBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_opcode(mut self, opcode: u8) -> Self {
+        self.script.push(opcode);
+        self
+    }
+
+    pub fn push_bytes(mut self, bytes: &[u8]) -> Self {
+        let len = bytes.len();
+        if len <= 75 {
+            self.script.push(len as u8);
+        } else if len <= 255 {
+            self.script.push(76); // OP_PUSHDATA1
+            self.script.push(len as u8);
+        } else if len <= 65535 {
+            self.script.push(77); // OP_PUSHDATA2
+            self.script.extend_from_slice(&(len as u16).to_le_bytes());
+        } else {
+            self.script.push(78); // OP_PUSHDATA4
+            self.script.extend_from_slice(&(len as u32).to_le_bytes());
+        }
+        self.script.extend_from_slice(bytes);
+        self
+    }
+    
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.script
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -4,49 +4,69 @@ use script_engine::{parse_script, ExecutionContext, Instruction};
 #[derive(Parser, Debug)]
 #[command(author, version, about = "CLI to evaluate Bitcoin script", long_about = None)]
 struct Args {
+    /// Evaluate a single combined script (ignores tx context if not provided)
     #[arg(short, long)]
-    eval: String,
+    eval: Option<String>,
+
+    /// Raw transaction hex to provide the execution context
+    #[arg(long)]
+    tx: Option<String>,
+
+    /// Input index of the transaction to evaluate (default: 0)
+    #[arg(short, long, default_value = "0")]
+    input_index: usize,
+
+    /// The ScriptPubKey (locking script) of the UTXO being spent
+    #[arg(long)]
+    script_pubkey: Option<String>,
+
+    /// Override the ScriptSig (unlocking script). If not provided and --tx is, it extracts it from the tx.
+    #[arg(long)]
+    script_sig: Option<String>,
+
+    /// Enable step-by-step execution tracing
+    #[arg(short='t', long)]
+    trace: bool,
 }
 
 fn main() {
     let args = Args::parse();
     
-    let instructions = match assemble(&args.eval) {
-        Ok(insts) => insts,
-        Err(e) => {
-            eprintln!("Failed to parse script: {}", e);
-            std::process::exit(1);
-        }
+    let tx = args.tx.map(|h| primitives::messages::TxMessage::read(&mut std::io::Cursor::new(hex::decode(h).unwrap())).unwrap())
+        .unwrap_or(primitives::transaction::TxMessage { version: 1, flag: 0, tx_in: vec![], tx_out: vec![], tx_witness: None, lock_time: 0 });
+
+    let (ssig_raw, spk_raw) = if let Some(e) = args.eval {
+        (vec![], assemble_raw(&e).unwrap())
+    } else {
+        let spk = assemble_raw(&args.script_pubkey.expect("Need --eval or --script-pubkey")).unwrap();
+        let ssig = args.script_sig.map(|s| assemble_raw(&s).unwrap()).unwrap_or_else(|| tx.tx_in[args.input_index].script_sig.clone());
+        (ssig, spk)
     };
+
+    let mut ctx = ExecutionContext::new(tx, args.input_index, spk_raw.clone());
+    ctx.trace = args.trace;
     
-    println!("Parsed instructions: {:?}", instructions);
-    
-    let dummy_tx = primitives::transaction::TxMessage {
-        version: 1,
-        flag: 0,
-        tx_in: vec![],
-        tx_out: vec![],
-        tx_witness: None,
-        lock_time: 0,
-    };
-    let mut context = ExecutionContext::new(dummy_tx, 0, vec![]);
-    match context.execute(&instructions) {
-        Ok(_) => {
-            println!("Execution successful!");
-            println!("Final stack: {:?}", context.stack);
-            if let Some(top) = context.stack.last() {
-                if top.len() == 1 {
-                    println!("Top value (num): {:?}", top[0]);
-                } else if !top.is_empty() {
-                    println!("Top value (hex): {}", hex::encode(top));
-                }
-            }
-        }
-        Err(e) => {
-            eprintln!("Execution failed: {}", e);
-            std::process::exit(1);
+    if !ssig_raw.is_empty() {
+        ctx.execute(&parse_script(&ssig_raw)).expect("ScriptSig failed");
+    }
+    ctx.execute(&parse_script(&spk_raw)).expect("ScriptPubKey failed");
+
+    println!("Execution successful!\nStack: {:?}", ctx.stack.iter().map(hex::encode).collect::<Vec<_>>());
+}
+
+fn assemble_raw(text: &str) -> Result<Vec<u8>, String> {
+    let mut b = script_engine::ScriptBuilder::new();
+    for t in text.split_whitespace() {
+        if t.starts_with("OP_PUSH") || t.starts_with("PUSHBYTES_") { continue; }
+        if let Ok(op) = name_to_opcode(t).or_else(|_| name_to_opcode(&format!("OP_{}", t))) {
+            b = b.push_opcode(op);
+        } else if let Ok(bytes) = hex::decode(t.trim_start_matches("0x")) {
+            b = b.push_bytes(&bytes);
+        } else {
+            return Err(format!("Unknown token: {}", t));
         }
     }
+    Ok(b.script)
 }
 
 fn name_to_opcode(name: &str) -> Result<u8, String> {
@@ -159,38 +179,3 @@ fn name_to_opcode(name: &str) -> Result<u8, String> {
     }
 }
 
-fn assemble(text: &str) -> Result<Vec<Instruction>, String> {
-    let mut script = Vec::new();
-    for token in text.split_whitespace() {
-        if let Ok(opcode) = name_to_opcode(token) {
-            script.push(opcode);
-        } else if let Some(hex_str) = token.strip_prefix("0x") {
-            let bytes = hex::decode(hex_str).map_err(|e| format!("Invalid hex: {}", e))?;
-            let len = bytes.len();
-            if len <= 75 {
-                script.push(len as u8);
-            } else if len <= 255 {
-                script.push(76);
-                script.push(len as u8);
-            } else if len <= 65535 {
-                script.push(77);
-                script.extend_from_slice(&(len as u16).to_le_bytes());
-            } else {
-                script.push(78);
-                script.extend_from_slice(&(len as u32).to_le_bytes());
-            }
-            script.extend_from_slice(&bytes);
-        } else {
-            // Attempt to parse as an opcode string adding OP_ prefix if it's missing
-            let mut formatted = String::from("OP_");
-            formatted.push_str(token);
-            if let Ok(opcode) = name_to_opcode(&formatted) {
-                script.push(opcode);
-            } else {
-                return Err(format!("Unknown token: {}", token));
-            }
-        }
-    }
-    
-    Ok(parse_script(&script))
-}
