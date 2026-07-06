@@ -134,70 +134,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     
-    match crate::chain::CHAIN_STATE.lock().unwrap().load_headers() {
-        Ok(count) if count > 0 => {
-            let chain = crate::chain::CHAIN_STATE.lock().unwrap();
-            info!("💾 {} en-têtes chargés depuis le disque. Reprise au bloc {}", count, chain.best_block_height);
-        }
-        Ok(_) => info!("💾 Aucun en-tête trouvé, on part de zéro !"),
-        Err(e) => error!("❌ Erreur lors du chargement des en-têtes : {}", e),
-    }
-
-    info!("Démarrage du mini-nœud Bitcoin sur le réseau {:?} avec un pool de {} pairs...", network, pool_size);
-
-    let peer_pool = discover_peers(network);
-    if peer_pool.is_empty() {
-        error!("Impossible de trouver des nœuds via DNS !");
-        return Ok(());
-    }
-    info!("📍 {} adresses IP récupérées via DNS.", peer_pool.len());
-
-    let peer_pool = Arc::new(peer_pool);
-    let peer_index = Arc::new(AtomicUsize::new(0));
-
-    let has_sync_node = Arc::new(AtomicBool::new(false));
     let filter_hashes = Arc::new(filter_hashes);
+    let network_clone = network.clone();
+    let filter_hashes_clone = filter_hashes.clone();
 
-    for peer_idx in 0..pool_size {
-        let has_sync_node = has_sync_node.clone();
-        let peer_pool = peer_pool.clone();
-        let peer_index = peer_index.clone();
-        let filter_hashes = filter_hashes.clone();
-        
-        tokio::spawn(async move {
-            loop {
-                let idx = peer_index.fetch_add(1, Ordering::SeqCst) % peer_pool.len();
-                let target_peer = peer_pool[idx];
+    // ponytail: Spawn heavy lifting into a background task so TUI boots immediately
+    tokio::spawn(async move {
+        info!("Chargement des en-têtes depuis le disque... ⏳");
+        let header_result = tokio::task::spawn_blocking(|| {
+            crate::chain::CHAIN_STATE.lock().unwrap().load_headers()
+        }).await.unwrap();
 
-                tui::update_peer(peer_idx, target_peer.to_string(), "Connexion... ⏳".to_string());
-                info!("Tentative de connexion à {}...", target_peer);
-                
-                let connect_result = timeout(Duration::from_secs(5), TcpStream::connect(&target_peer)).await;
-                
-                match connect_result {
-                    Ok(Ok(mut stream)) => {
-                        info!("✅ Connecté avec succès au peer {}!", target_peer);
-                        tui::update_peer(peer_idx, target_peer.to_string(), "Connecté 🤝".to_string());
-                        
-                        if let Err(e) = handle_connection(&mut stream, network, peer_idx, target_peer, has_sync_node.clone(), filter_hashes.clone()).await {
-                            error!("❌ Erreur avec {} : {}", target_peer, e);
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        warn!("❌ Impossible de se connecter à {} : {}", target_peer, e);
-                    }
-                    Err(_) => {
-                        warn!("⏱️ Timeout : Le nœud {} met trop de temps.", target_peer);
-                    }
-                }
-                
-                tui::update_peer(peer_idx, target_peer.to_string(), "Déconnecté ❌".to_string());
-                sleep(Duration::from_secs(5)).await;
+        match header_result {
+            Ok(count) if count > 0 => {
+                let chain = crate::chain::CHAIN_STATE.lock().unwrap();
+                info!("💾 {} en-têtes chargés. Reprise au bloc {}", count, chain.best_block_height);
             }
-        });
-    }
+            Ok(_) => info!("💾 Aucun en-tête trouvé, on part de zéro !"),
+            Err(e) => error!("❌ Erreur chargement des en-têtes : {}", e),
+        }
 
-    // Le TUI tourne sur le thread principal et bloque
+        info!("Démarrage sur {:?} avec un pool de {} pairs...", network_clone, pool_size);
+        
+        // Blocking DNS lookup
+        let peer_pool = tokio::task::spawn_blocking(move || discover_peers(network_clone)).await.unwrap();
+        if peer_pool.is_empty() {
+            error!("Impossible de trouver des nœuds via DNS !");
+            return;
+        }
+        info!("📍 {} adresses récupérées.", peer_pool.len());
+
+        let peer_pool = Arc::new(peer_pool);
+        let peer_index = Arc::new(AtomicUsize::new(0));
+        let has_sync_node = Arc::new(AtomicBool::new(false));
+
+        for peer_idx in 0..pool_size {
+            let has_sync_node = has_sync_node.clone();
+            let peer_pool = peer_pool.clone();
+            let peer_index = peer_index.clone();
+            let filter_hashes = filter_hashes_clone.clone();
+            
+            tokio::spawn(async move {
+                loop {
+                    let idx = peer_index.fetch_add(1, Ordering::SeqCst) % peer_pool.len();
+                    let target_peer = peer_pool[idx];
+
+                    crate::tui::update_peer(peer_idx, target_peer.to_string(), "Connexion... ⏳".to_string());
+                    
+                    let connect_result = timeout(Duration::from_secs(5), TcpStream::connect(&target_peer)).await;
+                    match connect_result {
+                        Ok(Ok(mut stream)) => {
+                            crate::tui::update_peer(peer_idx, target_peer.to_string(), "Connecté 🤝".to_string());
+                            if let Err(e) = handle_connection(&mut stream, network_clone, peer_idx, target_peer, has_sync_node.clone(), filter_hashes.clone()).await {
+                                error!("❌ Erreur {} : {}", target_peer, e);
+                            }
+                        }
+                        Ok(Err(_)) => { /* ignore silent failure */ }
+                        Err(_) => { /* timeout */ }
+                    }
+                    
+                    crate::tui::update_peer(peer_idx, target_peer.to_string(), "Déconnecté ❌".to_string());
+                    sleep(Duration::from_secs(5)).await;
+                }
+            });
+        }
+    });
+
+    // Le TUI tourne sur le thread principal et s'affiche instantanément !
     tui::run_tui().await?;
 
     Ok(())

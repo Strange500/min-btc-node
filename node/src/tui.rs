@@ -30,6 +30,8 @@ pub struct AppState {
     pub logs: Vec<String>,
     /// Ring buffer for incoming live transaction logs.
     pub txs: Vec<String>,
+    /// Total number of transactions processed
+    pub tx_count: u64,
 }
 
 /// Thread-safe global singleton storing the application's TUI state.
@@ -38,6 +40,7 @@ pub static APP_STATE: std::sync::LazyLock<std::sync::Mutex<AppState>> = std::syn
         peers: Vec::new(),
         logs: Vec::new(),
         txs: Vec::new(),
+        tx_count: 0,
     })
 });
 
@@ -50,6 +53,7 @@ pub static APP_STATE: std::sync::LazyLock<std::sync::Mutex<AppState>> = std::syn
 /// * `msg` - The transaction summary formatted as a String.
 pub fn add_tx(msg: String) {
     let mut state = APP_STATE.lock().unwrap();
+    state.tx_count += 1;
     state.txs.push(msg);
     if state.txs.len() > 100 {
         state.txs.remove(0);
@@ -112,7 +116,7 @@ pub async fn run_tui() -> Result<(), io::Error> {
                 .direction(Direction::Vertical)
                 .margin(1)
                 .constraints([
-                    Constraint::Length(3),      // Chain status text
+                    Constraint::Length(3),      // Header row
                     Constraint::Length(3),      // Gauge
                     Constraint::Length(7),      // Peers
                     Constraint::Percentage(50), // Txs
@@ -120,20 +124,31 @@ pub async fn run_tui() -> Result<(), io::Error> {
                 ].as_ref())
                 .split(f.area());
 
+            let header_chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(20), Constraint::Percentage(80)])
+                .split(chunks[0]);
+
+            // ponytail: Single-line logo prevents terminal height panics
+            let logo = Paragraph::new(" ₿ MINI-NODE")
+                .block(Block::default().borders(Borders::ALL).style(Style::default().fg(Color::LightYellow)));
+            f.render_widget(logo, header_chunks[0]);
+
             let (best_height, best_hash, target_height) = {
                 let chain = CHAIN_STATE.lock().unwrap();
                 (chain.best_block_height, chain.best_block_hash, chain.target_height)
             };
+            let tx_count = APP_STATE.lock().unwrap().tx_count;
 
             let mut hash_hex = String::with_capacity(64);
             for byte in best_hash.iter().rev() {
                 hash_hex.push_str(&format!("{:02x}", byte));
             }
 
-            let chain_text = format!("Hauteur: {} | Cible: {} | Dernier Hash: {}", best_height, target_height, hash_hex);
+            let chain_text = format!("Hauteur: {} | Cible: {} | Txs Vues: {} | Dernier Hash: {}", best_height, target_height, tx_count, hash_hex);
             let chain_block = Paragraph::new(chain_text)
-                .block(Block::default().title(" 🔗 BITCOIN MINI-NODE ").borders(Borders::ALL).style(Style::default().fg(Color::Yellow)));
-            f.render_widget(chain_block, chunks[0]);
+                .block(Block::default().title(" État de la Chaîne ").borders(Borders::ALL).style(Style::default().fg(Color::Cyan)));
+            f.render_widget(chain_block, header_chunks[1]);
 
             let ratio = if target_height > 0 {
                 (best_height as f64 / target_height as f64).min(1.0)
