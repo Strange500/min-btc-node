@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
 use std::io::{self, BufReader, BufWriter, Write};
 
 use primitives::messages::{BlockHeader, BlockMessage};
@@ -127,8 +126,3 @@ impl ChainState {
         }
     }
 }
-
-/// Global thread-safe singleton representing the node's blockchain state.
-pub static CHAIN_STATE: LazyLock<Mutex<ChainState>> = LazyLock::new(|| {
-    Mutex::new(ChainState::new())
-});

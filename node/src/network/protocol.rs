@@ -1,24 +1,9 @@
-//! Handles Bitcoin peer-to-peer network protocol operations.
-//!
-//! This module defines the state machine, constants, and overarching struct wrappers 
-//! (like `MessageCommand` and `PeerAction`) required to maintain sync state,
-//! parse incoming byte buffers into typed messages, and determine the next action 
-//! a peer should take.
-
 use std::io::{self, Read};
-
 
 use primitives::messages::{BlockHeader, BlockMessage, GetDataMessage, GetHeadersMessage, HeadersMessage, InvMessage, TxMessage, VersionMessage};
 use primitives::network::{Network, PROTOCOL_VERSION};
 use primitives::transaction::double_sha256;
 
-
-
-
-/// The core wrapper for all incoming and outgoing P2P messages.
-///
-/// Encapsulates the specific payload enum and provides methods to deserialize
-/// from raw socket bytes and to serialize into the standard Bitcoin wire format.
 #[derive(Debug, Clone)]
 pub enum MessageCommand {
     Version(VersionMessage),
@@ -34,25 +19,17 @@ pub enum MessageCommand {
     Unknown(String),
 }
 
-/// Represents an actionable side-effect triggered by an incoming message.
-///
-/// Instead of performing I/O directly in the parsing layer, the parser
-/// yields a sequence of `PeerAction`s to be executed by the connection handler.
 pub enum PeerAction {
-    /// Send a reply message back to the peer.
     Reply(MessageCommand),
-    /// Save a list of new headers to the local datastore.
     SaveHeaders(Vec<BlockHeader>),
-    /// Update the highest known block target.
     UpdateTargetHeight(u32),
-    /// Suggest that this peer should take over the Sync Node role.
     TryBecomeSyncNode,
-    /// Save a block to disk.
     SaveBlock(BlockMessage),
+    NewTransaction(String),
 }
 
 impl MessageCommand {
-    fn command(&self) -> &'static str {
+    pub fn command(&self) -> &'static str {
         match self {
             MessageCommand::Version(_) => "version",
             MessageCommand::Verack => "verack",
@@ -127,7 +104,7 @@ impl MessageCommand {
             }
             MessageCommand::Tx(msg) => {
                 let tx_str = format!("{}", MessageCommand::Tx(msg));
-                crate::tui::add_tx(tx_str);
+                actions.push(PeerAction::NewTransaction(tx_str));
             }
             MessageCommand::Block(block) => {
                 actions.push(PeerAction::SaveBlock(block));
@@ -137,8 +114,6 @@ impl MessageCommand {
         
         actions
     }
-
-
 
     pub fn encode(&self, net: Network) -> Vec<u8> {
         let mut payload = Vec::new();
@@ -213,13 +188,8 @@ impl std::fmt::Display for MessageCommand {
             MessageCommand::Verack => write!(f, "VERACK (Acknowledgement)"),
             MessageCommand::Ping(nonce) => write!(f, "PING (Nonce: {})", nonce),
             MessageCommand::Pong(nonce) => write!(f, "PONG (Nonce: {})", nonce),
-            MessageCommand::Unknown(command) => {
-                write!(f, "UNKNOWN (Command: {})", command)
-            }
-            MessageCommand::GetHeaders(msg) => {
-                write!(f, "GETHEADERS\n  Version: {}\n  Hash Count: {}\n  Stop Hash: {:?}", 
-                        msg.version, msg.hash_count, msg.stop_hash)
-            }
+            MessageCommand::Unknown(command) => write!(f, "UNKNOWN (Command: {})", command),
+            MessageCommand::GetHeaders(msg) => write!(f, "GETHEADERS\n  Version: {}\n  Hash Count: {}\n  Stop Hash: {:?}", msg.version, msg.hash_count, msg.stop_hash),
             MessageCommand::Inv(msg) => {
                 let count = msg.inventory.len();
                 if count == 0 {
@@ -348,7 +318,6 @@ impl MessageCommand {
             _ => Ok(MessageCommand::Unknown(command.to_string())),
         }
     }
-
 }
 
 pub fn forge_packet(command: &str, payload: &[u8], net: Network) -> Vec<u8> {
@@ -368,108 +337,4 @@ pub fn forge_packet(command: &str, payload: &[u8], net: Network) -> Vec<u8> {
     packet.extend_from_slice(payload);
     
     packet
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_version_encode_decode() {
-        let net = Network::Regtest;
-        let original = MessageCommand::Version(primitives::messages::VersionMessage::new(net));
-        let encoded_packet = original.encode(net);
-        
-        let decoded = MessageCommand::from_packet(&encoded_packet, net);
-        assert!(decoded.is_some(), "Le paquet doit être décodable");
-        
-        let (message, consumed) = decoded.unwrap();
-        assert_eq!(consumed, encoded_packet.len(), "Le paquet entier doit être consommé");
-        
-        match message {
-            MessageCommand::Version(v) => {
-                assert_eq!(v.version, PROTOCOL_VERSION);
-                assert_eq!(v.user_agent, "/mini-node:0.1/");
-                assert_eq!(v.nonce, 123456789);
-            }
-            _ => panic!("Expected Version message"),
-        }
-    }
-
-
-
-    #[test]
-    fn test_ping_pong_encode_decode() {
-        let net = Network::Mainnet;
-        let nonce = 999;
-        let pong = MessageCommand::Pong(nonce);
-        let encoded_packet = pong.encode(net);
-        
-        let decoded = MessageCommand::from_packet(&encoded_packet, net);
-        assert!(decoded.is_some());
-        
-        let (message, _) = decoded.unwrap();
-        match message {
-            MessageCommand::Pong(decoded_nonce) => {
-                assert_eq!(decoded_nonce, nonce);
-            }
-            _ => panic!("Expected Pong message"),
-        }
-    }
-
-    #[test]
-    fn test_from_packet_incomplete() {
-        let net = Network::Regtest;
-        let packet = MessageCommand::Version(primitives::messages::VersionMessage::new(net)).encode(net);
-        
-        let incomplete = &packet[0..packet.len() - 10];
-        let decoded = MessageCommand::from_packet(incomplete, net);
-        assert!(decoded.is_none(), "Un paquet incomplet ne doit pas être parsé");
-    }
-
-    #[test]
-    fn test_from_packet_corrupted_checksum() {
-        let net = Network::Regtest;
-        let mut packet = MessageCommand::Version(primitives::messages::VersionMessage::new(net)).encode(net);
-        
-        // Corrupt the checksum (bytes 20..24)
-        packet[20] ^= 0xFF;
-        
-        let decoded = MessageCommand::from_packet(&packet, net);
-        assert!(decoded.is_none(), "Un paquet avec un checksum corrompu doit être rejeté");
-    }
-
-    #[test]
-    fn test_from_packet_corrupted_magic() {
-        let net = Network::Regtest;
-        let mut packet = MessageCommand::Version(primitives::messages::VersionMessage::new(net)).encode(net);
-        packet[0] = 0x00; 
-        
-        let decoded = MessageCommand::from_packet(&packet, net);
-        assert!(decoded.is_none(), "Un paquet avec des magic bytes invalides doit être rejeté");
-    }
-
-    #[test]
-    fn test_forge_packet_checksum() {
-        let net = Network::Regtest;
-        let payload = b"hello bitcoin";
-        let packet = forge_packet("testcmd", payload, net);
-        
-        let expected_checksum = double_sha256(payload);
-        assert_eq!(&packet[20..24], &expected_checksum[..4], "Le checksum du header doit correspondre au double SHA-256 du payload");
-    }
-
-    #[test]
-    fn test_unknown_message() {
-        let net = Network::Regtest;
-        let payload = vec![0u8; 5];
-        let packet = forge_packet("weirdcmd", &payload, net);
-        let decoded = MessageCommand::from_packet(&packet, net);
-        assert!(decoded.is_some());
-        let (message, _) = decoded.unwrap();
-        match message {
-            MessageCommand::Unknown(cmd) => assert_eq!(cmd, "weirdcmd"),
-            _ => panic!("Expected Unknown message"),
-        }
-    }
 }

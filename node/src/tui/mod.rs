@@ -1,14 +1,7 @@
-//! Terminal User Interface (TUI) components.
-//!
-//! This module uses `ratatui` and `crossterm` to draw an interactive dashboard
-//! displaying node connection status, synchronization progress, recent transactions,
-//! and network logs. It maintains a global thread-safe state buffer to decouple
-//! rendering logic from asynchronous networking tasks.
-
 use ratatui::{
     backend::CrosstermBackend,
     crossterm::{
-        event::{self, Event, KeyCode},
+        event::{self, Event as CrosstermEvent, KeyCode},
         execute,
         terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
     },
@@ -18,99 +11,85 @@ use ratatui::{
     Terminal,
 };
 use std::{io, time::Duration};
-use crate::chain::CHAIN_STATE;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc::UnboundedReceiver;
 
-/// Holds the internal text buffers for the dashboard.
-///
-/// Limits the size of vectors to prevent unbounded memory growth during long runs.
+use crate::chain::ChainState;
+use crate::events::NodeEvent;
+
 pub struct AppState {
-    /// List of peer addresses and their connection status.
     pub peers: Vec<(String, String)>,
-    /// Ring buffer for generic system logs.
     pub logs: Vec<String>,
-    /// Ring buffer for incoming live transaction logs.
     pub txs: Vec<String>,
-    /// Total number of transactions processed
     pub tx_count: u64,
 }
 
-/// Thread-safe global singleton storing the application's TUI state.
-pub static APP_STATE: std::sync::LazyLock<std::sync::Mutex<AppState>> = std::sync::LazyLock::new(|| {
-    std::sync::Mutex::new(AppState {
-        peers: Vec::new(),
-        logs: Vec::new(),
-        txs: Vec::new(),
-        tx_count: 0,
-    })
-});
+impl AppState {
+    pub fn new() -> Self {
+        Self {
+            peers: Vec::new(),
+            logs: Vec::new(),
+            txs: Vec::new(),
+            tx_count: 0,
+        }
+    }
 
-/// Appends a new transaction string to the TUI display.
-///
-/// Limits the historical list to 100 transactions to save memory.
-///
-/// # Arguments
-///
-/// * `msg` - The transaction summary formatted as a String.
-pub fn add_tx(msg: String) {
-    let mut state = APP_STATE.lock().unwrap();
-    state.tx_count += 1;
-    state.txs.push(msg);
-    if state.txs.len() > 100 {
-        state.txs.remove(0);
+    pub fn handle_event(&mut self, event: NodeEvent) {
+        match event {
+            NodeEvent::LogInfo(msg) | NodeEvent::LogError(msg) | NodeEvent::LogWarn(msg) => {
+                self.logs.push(msg);
+                if self.logs.len() > 100 {
+                    self.logs.remove(0);
+                }
+            }
+            NodeEvent::PeerConnected { idx, addr } => {
+                if idx >= self.peers.len() {
+                    self.peers.resize(idx + 1, ("".to_string(), "Déconnecté ❌".to_string()));
+                }
+                self.peers[idx] = (addr, "Connecté 🤝".to_string());
+            }
+            NodeEvent::PeerDisconnected { idx } => {
+                if idx < self.peers.len() {
+                    self.peers[idx].1 = "Déconnecté ❌".to_string();
+                }
+            }
+            NodeEvent::PeerStatusUpdate { idx, status } => {
+                if idx < self.peers.len() {
+                    self.peers[idx].1 = status;
+                }
+            }
+            NodeEvent::NewTransaction(msg) => {
+                self.tx_count += 1;
+                self.txs.push(msg);
+                if self.txs.len() > 100 {
+                    self.txs.remove(0);
+                }
+            }
+            NodeEvent::ChainUpdated { .. } => {
+                // Handled in drawing using ChainState reference
+            }
+        }
     }
 }
 
-/// Appends a general network log message to the TUI display.
-///
-/// Limits the historical list to 100 messages to save memory.
-///
-/// # Arguments
-///
-/// * `msg` - The log message to display.
-pub fn add_log(msg: String) {
-    let mut state = APP_STATE.lock().unwrap();
-    state.logs.push(msg);
-    if state.logs.len() > 100 {
-        state.logs.remove(0);
-    }
-}
-
-/// Updates the status of a specific peer in the dashboard.
-///
-/// Ensures the internal peer list expands automatically to accommodate new indexes.
-///
-/// # Arguments
-///
-/// * `idx` - The zero-based index of the connection slot.
-/// * `address` - The peer's `SocketAddr` formatted as a string.
-/// * `status` - A human-readable string indicating the current connection state.
-pub fn update_peer(idx: usize, address: String, status: String) {
-    let mut state = APP_STATE.lock().unwrap();
-    if idx >= state.peers.len() {
-        state.peers.resize(idx + 1, ("".to_string(), "Déconnecté ❌".to_string()));
-    }
-    state.peers[idx] = (address, status);
-}
-
-/// Enters the alternate screen buffer and blocks the current thread to draw the TUI loop.
-///
-/// Polls for keyboard input (`q` to quit) and renders the UI every 100ms.
-///
-/// # Errors
-///
-/// Returns an `io::Error` if terminal mode switching fails or rendering encounters an error.
-///
-/// # Exit Status
-///
-/// Restores the user's normal terminal on exit.
-pub async fn run_tui() -> Result<(), io::Error> {
+pub async fn run_tui(
+    chain_state: Arc<Mutex<ChainState>>,
+    mut event_rx: UnboundedReceiver<NodeEvent>,
+) -> Result<(), io::Error> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
+    let mut state = AppState::new();
+
     loop {
+        // Drain events
+        while let Ok(event) = event_rx.try_recv() {
+            state.handle_event(event);
+        }
+
         terminal.draw(|f| {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
@@ -129,16 +108,15 @@ pub async fn run_tui() -> Result<(), io::Error> {
                 .constraints([Constraint::Percentage(20), Constraint::Percentage(80)])
                 .split(chunks[0]);
 
-            // ponytail: Single-line logo prevents terminal height panics
             let logo = Paragraph::new(" ₿ MINI-NODE")
                 .block(Block::default().borders(Borders::ALL).style(Style::default().fg(Color::LightYellow)));
             f.render_widget(logo, header_chunks[0]);
 
             let (best_height, best_hash, target_height) = {
-                let chain = CHAIN_STATE.lock().unwrap();
+                let chain = chain_state.lock().unwrap();
                 (chain.best_block_height, chain.best_block_hash, chain.target_height)
             };
-            let tx_count = APP_STATE.lock().unwrap().tx_count;
+            let tx_count = state.tx_count;
 
             let mut hash_hex = String::with_capacity(64);
             for byte in best_hash.iter().rev() {
@@ -162,7 +140,6 @@ pub async fn run_tui() -> Result<(), io::Error> {
                 .label(format!("{:.2}%", ratio * 100.0));
             f.render_widget(gauge, chunks[1]);
 
-            let state = APP_STATE.lock().unwrap();
             let mut peer_items = Vec::new();
             for (addr, status) in &state.peers {
                 if !addr.is_empty() {
@@ -191,11 +168,13 @@ pub async fn run_tui() -> Result<(), io::Error> {
             f.render_widget(logs_list, chunks[4]);
         })?;
 
-        if event::poll(Duration::from_millis(100))?
-            && let Event::Key(key) = event::read()?
-                && key.code == KeyCode::Char('q') {
+        if event::poll(Duration::from_millis(100))? {
+            if let CrosstermEvent::Key(key) = event::read()? {
+                if key.code == KeyCode::Char('q') {
                     break;
                 }
+            }
+        }
     }
 
     disable_raw_mode()?;
