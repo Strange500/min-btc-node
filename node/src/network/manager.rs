@@ -130,11 +130,7 @@ impl PeerManager {
                     }
                     JobResult::BlockFetched { block } => {
                         let hash = block.header.get_hash();
-                        if let Err(e) = self.chain_state.save_block(&block, self.network.clone()) {
-                            self.log(format!("Failed to save block: {}", e));
-                        } else {
-                            self.log(format!("Saved block {:x?} from peer {}", hash, peer_id));
-                        }
+                        self.log(format!("Fetched block {:x?} from peer {}, discarding (SPV mode)", hash, peer_id));
                     }
                     JobResult::TxBroadcasted => {
                         // Successfully broadcast

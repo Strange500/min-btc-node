@@ -86,21 +86,7 @@ impl ChainState {
         Ok(added)
     }
 
-    pub fn save_block(&self, block: &BlockMessage, net: Network) -> io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("blocks.dat")?;
-            
-        let mut payload = Vec::new();
-        block.write_to_disk(&mut payload)?;
-        
-        file.write_all(&net.magic())?;
-        file.write_all(&(payload.len() as u32).to_le_bytes())?;
-        file.write_all(&payload)?;
-        
-        Ok(())
-    }
+
 
     fn verify_block_header(&self, header: &BlockHeader, prev_header: Option<&BlockHeader>) -> bool {
         // Check proof of work

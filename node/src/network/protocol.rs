@@ -18,14 +18,7 @@ pub enum MessageCommand {
     Unknown(String),
 }
 
-pub enum PeerAction {
-    Reply(MessageCommand),
-    SaveHeaders(Vec<BlockHeader>),
-    UpdateTargetHeight(u32),
-    TryBecomeSyncNode,
-    SaveBlock(BlockMessage),
-    NewTransaction(String),
-}
+
 
 impl MessageCommand {
     pub fn command(&self) -> &'static str {
@@ -56,62 +49,6 @@ impl MessageCommand {
             MessageCommand::Unknown(_) => Ok(()),
             _ => Ok(()),
         }
-    }
-}
-
-impl MessageCommand {
-    pub fn process(self) -> Vec<PeerAction> {
-        let mut actions = Vec::new();
-
-        match self {
-            MessageCommand::Ping(nonce) => {
-                actions.push(PeerAction::Reply(MessageCommand::Pong(nonce)));
-            }
-            MessageCommand::Version(v) => {
-                actions.push(PeerAction::Reply(MessageCommand::Verack));
-                actions.push(PeerAction::UpdateTargetHeight(v.start_height as u32));
-            }
-            MessageCommand::GetHeaders(_) => {
-                actions.push(PeerAction::Reply(MessageCommand::Verack));
-            }
-            MessageCommand::Inv(mut data) => {
-                let inventory = std::mem::take(&mut data.inventory);
-                if !inventory.is_empty() {
-                    actions.push(PeerAction::Reply(MessageCommand::GetData(primitives::messages::GetDataMessage {
-                        inventory,
-                    })));
-                }
-            }
-            MessageCommand::Header(mut msg) => {
-                let headers = std::mem::take(&mut msg.headers);
-                if !headers.is_empty() {
-                    let mut inventory = Vec::new();
-                    for header in &headers {
-                        inventory.push(primitives::messages::InventoryVector {
-                            inv_type: primitives::messages::ObjectType::MsgBlock,
-                            hash: header.get_hash(),
-                        });
-                    }
-                    actions.push(PeerAction::Reply(MessageCommand::GetData(primitives::messages::GetDataMessage {
-                        inventory,
-                    })));
-                    actions.push(PeerAction::SaveHeaders(headers));
-                }
-            }
-            MessageCommand::Verack => {
-                actions.push(PeerAction::TryBecomeSyncNode);
-            }
-            MessageCommand::Tx(msg) => {
-                let tx_str = format!("{}", MessageCommand::Tx(msg));
-                actions.push(PeerAction::NewTransaction(tx_str));
-            }
-            MessageCommand::Block(block) => {
-                actions.push(PeerAction::SaveBlock(block));
-            }
-            _ => {}
-        }
-        
-        actions
     }
 
     pub fn encode(&self) -> std::io::Result<Packet> {

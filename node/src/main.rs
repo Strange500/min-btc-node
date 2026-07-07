@@ -13,7 +13,6 @@
 //! ```
 
 mod chain;
-mod events;
 mod network;
 mod tui;
 

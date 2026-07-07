@@ -1,6 +1,5 @@
 [workspace]
 members = [
-    "node", "primitives",
-    "script-engine"
+    "node", "primitives"
 ]
 resolver = "2"
