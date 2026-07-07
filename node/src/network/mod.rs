@@ -1,4 +1,6 @@
+pub mod packet;
 pub mod protocol;
+pub mod display;
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +15,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use primitives::network::Network;
 use crate::chain::ChainState;
 use crate::events::NodeEvent;
+use self::packet::Packet;
 use self::protocol::{MessageCommand, PeerAction};
 
 pub fn discover_peers(network: Network, event_tx: &UnboundedSender<NodeEvent>) -> Vec<SocketAddr> {
@@ -56,8 +59,9 @@ pub async fn handle_connection(
     chain_state: Arc<Mutex<ChainState>>,
     event_tx: UnboundedSender<NodeEvent>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let version_message = MessageCommand::Version(primitives::messages::VersionMessage::new(network)).encode(network);
-    stream.write_all(&version_message).await?;
+    let version_message = MessageCommand::Version(primitives::messages::VersionMessage::new(network));
+    let version_packet = version_message.encode()?;
+    stream.write_all(&version_packet.encode(network)).await?;
 
     if !filter_hashes.is_empty() {
         let _ = event_tx.send(NodeEvent::LogInfo(format!("🛡️  Filtrage Client-Side activé pour {} adresses sur le nœud {}.", filter_hashes.len(), target_peer)));
@@ -81,24 +85,28 @@ pub async fn handle_connection(
         
         pending.extend_from_slice(&buffer[..n]);
 
-        while let Some((message, consumed)) = MessageCommand::from_packet(&pending, network) {
+        while let Some((packet, consumed)) = Packet::parse(&pending, network) {
             pending.drain(0..consumed);
             
-            if message.matches_filter(&filter_hashes) {
-                let _ = event_tx.send(NodeEvent::LogInfo(format!("📥 {}", message)));
-            }
+            if let Some(message) = MessageCommand::from_packet(&packet) {
+                if message.matches_filter(&filter_hashes) {
+                    let _ = event_tx.send(NodeEvent::LogInfo(format!("📥 {}", message)));
+                }
 
-            let actions = message.process();
-            handle_peer_actions(
-                stream,
-                actions,
-                network,
-                peer_idx,
-                target_peer,
-                &mut guard,
-                chain_state.clone(),
-                event_tx.clone(),
-            ).await?;
+                let actions = message.process();
+                handle_peer_actions(
+                    stream,
+                    actions,
+                    network,
+                    peer_idx,
+                    target_peer,
+                    &mut guard,
+                    chain_state.clone(),
+                    event_tx.clone(),
+                ).await?;
+            } else {
+                let _ = event_tx.send(NodeEvent::LogWarn(format!("⚠️ Received invalid message payload for command: {}", packet.command)));
+            }
         }
     }
 
@@ -119,7 +127,8 @@ async fn handle_peer_actions(
         match action {
             PeerAction::Reply(reply) => {
                 let _ = event_tx.send(NodeEvent::LogInfo(format!("📤 {}", reply)));
-                stream.write_all(&reply.encode(network)).await?;
+                let packet = reply.encode()?;
+                stream.write_all(&packet.encode(network)).await?;
             }
             PeerAction::UpdateTargetHeight(height) => {
                 let mut chain = chain_state.lock().unwrap();
@@ -184,6 +193,7 @@ async fn request_headers(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let locator_hash = chain_state.lock().unwrap().get_locator_hash(network);
     let getheaders = MessageCommand::GetHeaders(primitives::messages::GetHeadersMessage::new(locator_hash));
-    stream.write_all(&getheaders.encode(network)).await?;
+    let packet = getheaders.encode()?;
+    stream.write_all(&packet.encode(network)).await?;
     Ok(())
 }
