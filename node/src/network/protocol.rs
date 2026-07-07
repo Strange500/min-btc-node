@@ -149,41 +149,20 @@ impl MessageCommand {
 impl MessageCommand {
     fn decipher(command: &str, payload: &[u8]) -> io::Result<MessageCommand> {
         let mut cursor = io::Cursor::new(payload);
+        let mut read_u64 = || -> io::Result<u64> {
+            let mut buf = [0u8; 8];
+            cursor.read_exact(&mut buf)?;
+            Ok(u64::from_le_bytes(buf))
+        };
+
         match command {
-            "ping" => {
-                let mut buf = [0u8; 8];
-                cursor.read_exact(&mut buf)?;
-                Ok(MessageCommand::Ping(u64::from_le_bytes(buf)))
-            }
-            "pong" => {
-                let mut buf = [0u8; 8];
-                cursor.read_exact(&mut buf)?;
-                Ok(MessageCommand::Pong(u64::from_le_bytes(buf)))
-            }
-            "version" => {
-                let version_msg = VersionMessage::read(&mut cursor)?;
-                Ok(MessageCommand::Version(version_msg))
-            }
-            "inv" => {
-                let inv_msg = InvMessage::read(&mut cursor)?;
-                Ok(MessageCommand::Inv(inv_msg))
-            }
-            "tx" => {
-                match TxMessage::read(&mut cursor) {
-                    Ok(tx) => Ok(MessageCommand::Tx(tx)),
-                    Err(e) => Err(e),
-                }
-            }
-            "block" => {
-                match BlockMessage::read(&mut cursor) {
-                    Ok(block) => Ok(MessageCommand::Block(block)),
-                    Err(e) => Err(e),
-                }
-            }
-            "headers" => {
-                let headers_msg = HeadersMessage::read(&mut cursor)?;
-                Ok(MessageCommand::Header(headers_msg))
-            }
+            "ping" => Ok(MessageCommand::Ping(read_u64()?)),
+            "pong" => Ok(MessageCommand::Pong(read_u64()?)),
+            "version" => Ok(MessageCommand::Version(VersionMessage::read(&mut cursor)?)),
+            "inv" => Ok(MessageCommand::Inv(InvMessage::read(&mut cursor)?)),
+            "tx" => Ok(MessageCommand::Tx(TxMessage::read(&mut cursor)?)),
+            "block" => Ok(MessageCommand::Block(BlockMessage::read(&mut cursor)?)),
+            "headers" => Ok(MessageCommand::Header(HeadersMessage::read(&mut cursor)?)),
             "verack" => Ok(MessageCommand::Verack),
             _ => Ok(MessageCommand::Unknown(command.to_string())),
         }
