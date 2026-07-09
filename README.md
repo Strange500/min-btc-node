@@ -13,21 +13,15 @@ This project is evolving from a standalone P2P network crawler into a fully-fled
 
 ## Project Structure
 
-This repository is organized as a Cargo workspace containing two core components:
+This repository is organized as a Cargo workspace containing the core node component:
 
-### 1. Terminal Wallet Node (`node`)
+### Terminal Wallet Node (`node`)
 The autonomous SPV network client responsible for handling the P2P layer and UI state.
 * **Network Handshake**: Fully implements the Bitcoin protocol handshake (`version`, `verack`) and heartbeat keep-alives (`ping`, `pong`).
 * **Header Synchronization**: Automatically negotiates and downloads block headers via `getheaders`.
 * **PoW Validation**: Cryptographically validates the double SHA-256 Proof-of-Work constraints for all ingested headers.
 * **Binary Persistence**: Persists headers to a compact, raw binary `.dat` file (80 bytes per block) to minimize disk overhead and syscalls.
 * **Live TUI**: A terminal interface visualizing sync progress, live transactions, and connected peers.
-
-### 2. Script Execution Engine (`script-engine`)
-A stateless, standalone Stack-Based Virtual Machine (VM) responsible for evaluating Bitcoin locking (`scriptPubKey`) and unlocking (`scriptSig`/Witness) scripts.
-* **Tokenization**: Parsing raw byte arrays into executable Bitcoin Opcodes.
-* **Opcode Execution**: Processing stack manipulation, bitwise logic, and cryptographic operations (e.g., `OP_CHECKSIG`, `OP_HASH160`) using `secp256k1`.
-* **Transaction Types**: Support for evaluating standard output types, including P2PKH and native SegWit (P2WPKH).
 
 ## Roadmap: Transition to a Terminal Wallet
 
