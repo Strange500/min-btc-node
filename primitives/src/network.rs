@@ -1,5 +1,9 @@
 pub const PROTOCOL_VERSION: i32 = 70015;
 
+pub const NODE_NETWORK: u64 = 1;
+pub const NODE_WITNESS: u64 = 1 << 3;
+pub const NODE_COMPACT_FILTERS: u64 = 1 << 6;
+
 /// Enumerates supported Bitcoin network types.
 ///
 /// Controls magic bytes, DNS seeds, and genesis hashes for protocol synchronization.

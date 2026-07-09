@@ -5,7 +5,7 @@
 //! `write()` methods for moving these structures directly onto the TCP socket.
 
 use std::io::{self, Read, Write};
-use crate::network::{Network, PROTOCOL_VERSION};
+use crate::network::{Network, PROTOCOL_VERSION, NODE_COMPACT_FILTERS, NODE_WITNESS};
 use crate::codec::{read_varint, write_varint};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -384,3 +384,135 @@ impl GetDataMessage {
 
 
 pub use crate::transaction::*;
+
+// BIP 157: Compact Block Filter Messages
+
+#[derive(Debug, Clone)]
+pub struct GetCFCheckptMessage {
+    pub filter_type: u8,
+    pub stop_hash: [u8; 32],
+}
+
+impl GetCFCheckptMessage {
+    pub fn write(&self, writer: &mut impl Write) -> io::Result<()> {
+        writer.write_all(&[self.filter_type])?;
+        writer.write_all(&self.stop_hash)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CFCheckptMessage {
+    pub filter_type: u8,
+    pub stop_hash: [u8; 32],
+    pub filter_headers: Vec<[u8; 32]>,
+}
+
+impl CFCheckptMessage {
+    pub fn read(reader: &mut impl Read) -> io::Result<Self> {
+        let mut buf1 = [0u8; 1];
+        reader.read_exact(&mut buf1)?;
+        let filter_type = buf1[0];
+
+        let mut stop_hash = [0u8; 32];
+        reader.read_exact(&mut stop_hash)?;
+
+        let count = read_varint(reader)?;
+        let mut filter_headers = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let mut hash = [0u8; 32];
+            reader.read_exact(&mut hash)?;
+            filter_headers.push(hash);
+        }
+
+        Ok(CFCheckptMessage { filter_type, stop_hash, filter_headers })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GetCFHeadersMessage {
+    pub filter_type: u8,
+    pub start_height: u32,
+    pub stop_hash: [u8; 32],
+}
+
+impl GetCFHeadersMessage {
+    pub fn write(&self, writer: &mut impl Write) -> io::Result<()> {
+        writer.write_all(&[self.filter_type])?;
+        writer.write_all(&self.start_height.to_le_bytes())?;
+        writer.write_all(&self.stop_hash)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CFHeadersMessage {
+    pub filter_type: u8,
+    pub stop_hash: [u8; 32],
+    pub previous_filter_header: [u8; 32],
+    pub filter_hashes: Vec<[u8; 32]>,
+}
+
+impl CFHeadersMessage {
+    pub fn read(reader: &mut impl Read) -> io::Result<Self> {
+        let mut buf1 = [0u8; 1];
+        reader.read_exact(&mut buf1)?;
+        let filter_type = buf1[0];
+
+        let mut stop_hash = [0u8; 32];
+        reader.read_exact(&mut stop_hash)?;
+
+        let mut previous_filter_header = [0u8; 32];
+        reader.read_exact(&mut previous_filter_header)?;
+
+        let count = read_varint(reader)?;
+        let mut filter_hashes = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let mut hash = [0u8; 32];
+            reader.read_exact(&mut hash)?;
+            filter_hashes.push(hash);
+        }
+
+        Ok(CFHeadersMessage { filter_type, stop_hash, previous_filter_header, filter_hashes })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GetCFiltersMessage {
+    pub filter_type: u8,
+    pub start_height: u32,
+    pub stop_hash: [u8; 32],
+}
+
+impl GetCFiltersMessage {
+    pub fn write(&self, writer: &mut impl Write) -> io::Result<()> {
+        writer.write_all(&[self.filter_type])?;
+        writer.write_all(&self.start_height.to_le_bytes())?;
+        writer.write_all(&self.stop_hash)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CFilterMessage {
+    pub filter_type: u8,
+    pub block_hash: [u8; 32],
+    pub filter_bytes: Vec<u8>,
+}
+
+impl CFilterMessage {
+    pub fn read(reader: &mut impl Read) -> io::Result<Self> {
+        let mut buf1 = [0u8; 1];
+        reader.read_exact(&mut buf1)?;
+        let filter_type = buf1[0];
+
+        let mut block_hash = [0u8; 32];
+        reader.read_exact(&mut block_hash)?;
+
+        let count = read_varint(reader)?;
+        let mut filter_bytes = vec![0u8; count as usize];
+        reader.read_exact(&mut filter_bytes)?;
+
+        Ok(CFilterMessage { filter_type, block_hash, filter_bytes })
+    }
+}
