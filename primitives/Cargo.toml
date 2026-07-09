@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 sha2 = "0.11.0"
 bs58 = { version = "0.5.1", features = ["check"] }
+siphasher = "1.0"
