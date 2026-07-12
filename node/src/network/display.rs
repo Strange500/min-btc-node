@@ -100,6 +100,12 @@ impl std::fmt::Display for MessageCommand {
                 }
             }
             MessageCommand::Block(msg) => write!(f, "BLOCK: {}", msg.header.get_hash().iter().rev().map(|b| format!("{:02x}", b)).collect::<String>()),
+            MessageCommand::GetCFCheckpt(_) => write!(f, "GETCFCHECKPT"),
+            MessageCommand::CFCheckpt(_) => write!(f, "CFCHECKPT"),
+            MessageCommand::GetCFHeaders(_) => write!(f, "GETCFHEADERS"),
+            MessageCommand::CFHeaders(msg) => write!(f, "CFHEADERS\n  Count: {}", msg.filter_hashes.len()),
+            MessageCommand::GetCFilters(_) => write!(f, "GETCFILTERS"),
+            MessageCommand::CFilter(msg) => write!(f, "CFILTER\n  Block Hash: {:?}", msg.block_hash),
         }
     }
 }

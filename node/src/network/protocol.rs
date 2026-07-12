@@ -1,6 +1,10 @@
 use std::io::{self, Read};
 
-use primitives::messages::{BlockHeader, BlockMessage, GetDataMessage, GetHeadersMessage, HeadersMessage, InvMessage, TxMessage, VersionMessage};
+use primitives::messages::{
+    BlockHeader, BlockMessage, GetDataMessage, GetHeadersMessage, HeadersMessage, InvMessage, 
+    TxMessage, VersionMessage, GetCFCheckptMessage, CFCheckptMessage, GetCFHeadersMessage, 
+    CFHeadersMessage, GetCFiltersMessage, CFilterMessage
+};
 use crate::network::packet::Packet;
 
 #[derive(Debug, Clone)]
@@ -15,10 +19,14 @@ pub enum MessageCommand {
     Header(HeadersMessage),
     GetData(GetDataMessage),
     Block(BlockMessage),
+    GetCFCheckpt(GetCFCheckptMessage),
+    CFCheckpt(CFCheckptMessage),
+    GetCFHeaders(GetCFHeadersMessage),
+    CFHeaders(CFHeadersMessage),
+    GetCFilters(GetCFiltersMessage),
+    CFilter(CFilterMessage),
     Unknown(String),
 }
-
-
 
 impl MessageCommand {
     pub fn command(&self) -> &'static str {
@@ -33,6 +41,12 @@ impl MessageCommand {
             MessageCommand::Header(_) => "headers",
             MessageCommand::Tx(_) => "tx",
             MessageCommand::Block(_) => "block",
+            MessageCommand::GetCFCheckpt(_) => "getcfcheckpt",
+            MessageCommand::CFCheckpt(_) => "cfcheckpt",
+            MessageCommand::GetCFHeaders(_) => "getcfheaders",
+            MessageCommand::CFHeaders(_) => "cfheaders",
+            MessageCommand::GetCFilters(_) => "getcfilters",
+            MessageCommand::CFilter(_) => "cfilter",
             MessageCommand::Unknown(_) => "unknown",
         }
     }
@@ -46,6 +60,9 @@ impl MessageCommand {
             MessageCommand::GetData(msg) => msg.write(writer),
             MessageCommand::Tx(msg) => writer.write_all(&msg.encode()),
             MessageCommand::Block(msg) => msg.write_to_disk(writer),
+            MessageCommand::GetCFCheckpt(msg) => msg.write(writer),
+            MessageCommand::GetCFHeaders(msg) => msg.write(writer),
+            MessageCommand::GetCFilters(msg) => msg.write(writer),
             MessageCommand::Unknown(_) => Ok(()),
             _ => Ok(()),
         }
@@ -82,7 +99,6 @@ impl MessageCommand {
     }
 }
 
-
 impl MessageCommand {
     fn decipher(command: &str, payload: &[u8]) -> io::Result<MessageCommand> {
         let mut cursor = io::Cursor::new(payload);
@@ -101,6 +117,9 @@ impl MessageCommand {
             "block" => Ok(MessageCommand::Block(BlockMessage::read(&mut cursor)?)),
             "headers" => Ok(MessageCommand::Header(HeadersMessage::read(&mut cursor)?)),
             "verack" => Ok(MessageCommand::Verack),
+            "cfcheckpt" => Ok(MessageCommand::CFCheckpt(CFCheckptMessage::read(&mut cursor)?)),
+            "cfheaders" => Ok(MessageCommand::CFHeaders(CFHeadersMessage::read(&mut cursor)?)),
+            "cfilter" => Ok(MessageCommand::CFilter(CFilterMessage::read(&mut cursor)?)),
             _ => Ok(MessageCommand::Unknown(command.to_string())),
         }
     }

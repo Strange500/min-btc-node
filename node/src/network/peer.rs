@@ -94,6 +94,24 @@ pub async fn run_worker(
                                     });
                                 }
                             }
+                            MessageCommand::CFHeaders(msg) => {
+                                if let Some(NetworkJob::FetchCFHeaders { .. }) = current_job {
+                                    let _ = manager_tx.send(PeerMessage::JobCompleted {
+                                        peer_id,
+                                        job: current_job.take().unwrap(),
+                                        result: JobResult::CFHeadersFetched { filter_hashes: msg.filter_hashes },
+                                    });
+                                }
+                            }
+                            MessageCommand::CFilter(msg) => {
+                                if let Some(NetworkJob::FetchCFilters { .. }) = current_job {
+                                    let _ = manager_tx.send(PeerMessage::JobCompleted {
+                                        peer_id,
+                                        job: current_job.take().unwrap(),
+                                        result: JobResult::CFilterFetched { block_hash: msg.block_hash, filter_bytes: msg.filter_bytes },
+                                    });
+                                }
+                            }
                             MessageCommand::Inv(msg) => {
                                 // Auto-respond with GetData for anything we don't have
                                 if !msg.inventory.is_empty() {
@@ -155,6 +173,32 @@ pub async fn run_worker(
                                     let _ = manager_tx.send(PeerMessage::JobCompleted {
                                         peer_id, job, result: JobResult::TxBroadcasted
                                     });
+                                }
+                            }
+                            NetworkJob::FetchCFHeaders { start_height, stop_hash } => {
+                                let req = MessageCommand::GetCFHeaders(primitives::messages::GetCFHeadersMessage {
+                                    filter_type: 0x00,
+                                    start_height: *start_height,
+                                    stop_hash: stop_hash.clone(),
+                                });
+                                if let Err(e) = stream.write_all(&req.encode()?.encode(network.clone())).await {
+                                    let _ = manager_tx.send(PeerMessage::JobCompleted {
+                                        peer_id, job, result: JobResult::Failed(e.to_string())
+                                    });
+                                    break;
+                                }
+                            }
+                            NetworkJob::FetchCFilters { start_height, stop_hash } => {
+                                let req = MessageCommand::GetCFilters(primitives::messages::GetCFiltersMessage {
+                                    filter_type: 0x00,
+                                    start_height: *start_height,
+                                    stop_hash: stop_hash.clone(),
+                                });
+                                if let Err(e) = stream.write_all(&req.encode()?.encode(network.clone())).await {
+                                    let _ = manager_tx.send(PeerMessage::JobCompleted {
+                                        peer_id, job, result: JobResult::Failed(e.to_string())
+                                    });
+                                    break;
                                 }
                             }
                         }

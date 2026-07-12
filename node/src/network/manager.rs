@@ -125,12 +125,38 @@ impl PeerManager {
                                 self.job_queue.push_front(NetworkJob::FetchHeaders {
                                     locator_hash: self.chain_state.get_locator_hash(self.network.clone()),
                                 });
+                            } else {
+                                // Sync is caught up, start fetching filter headers
+                                self.job_queue.push_back(NetworkJob::FetchCFHeaders {
+                                    start_height: 0, // In a real node, start from the last known good filter height
+                                    stop_hash: self.chain_state.best_block_hash.clone(),
+                                });
                             }
                         }
                     }
                     JobResult::BlockFetched { block } => {
                         let hash = block.header.get_hash();
                         self.log(format!("Fetched block {:x?} from peer {}, discarding (SPV mode)", hash, peer_id));
+                    }
+                    JobResult::CFHeadersFetched { filter_hashes } => {
+                        self.log(format!("Fetched {} CFHeaders from peer {}", filter_hashes.len(), peer_id));
+                        if let Some(last_hash) = filter_hashes.last() {
+                            // After we get the filter headers, we request the actual filters
+                            self.job_queue.push_back(NetworkJob::FetchCFilters {
+                                start_height: 0, // Simplified: fetch from 0 to the latest hash we got
+                                stop_hash: last_hash.clone(),
+                            });
+                        }
+                    }
+                    JobResult::CFilterFetched { block_hash, filter_bytes } => {
+                        self.log(format!("Fetched CFilter for block {:x?} from peer {}", block_hash, peer_id));
+                        if let Ok(filter) = primitives::gcs::GCSFilter::new(&filter_bytes) {
+                            let dummy_addresses: Vec<Vec<u8>> = vec![]; // We would fetch this from our wallet
+                            if filter.match_any(&block_hash, &dummy_addresses) {
+                                self.log(format!("Filter MATCH for block {:x?}!", block_hash));
+                                // Self::job_queue.push_back(NetworkJob::FetchBlock { hash: block_hash });
+                            }
+                        }
                     }
                     JobResult::TxBroadcasted => {
                         // Successfully broadcast
@@ -170,6 +196,8 @@ impl PeerManager {
                             NetworkJob::FetchHeaders { .. } => "Syncing 👑".to_string(),
                             NetworkJob::FetchBlock { .. } => "Fetching Block 📦".to_string(),
                             NetworkJob::BroadcastTx { .. } => "Broadcasting Tx 📤".to_string(),
+                            NetworkJob::FetchCFHeaders { .. } => "Syncing Filters 🗃️".to_string(),
+                            NetworkJob::FetchCFilters { .. } => "Checking Filter 🔎".to_string(),
                         };
                         self.update_peer_status(peer_id, status);
                     } else {
