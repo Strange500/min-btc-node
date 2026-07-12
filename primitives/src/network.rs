@@ -57,10 +57,10 @@ impl Network {
     pub fn dns_seeds(self) -> &'static [&'static str] {
         match self {
             Network::Mainnet => &[
-                "seed.bitcoin.sipa.be",
-                "dnsseed.bluematt.me",
-                "dnsseed.bitcoin.dashjr.org",
-                "seed.bitcoinstats.com",
+                "x49.seed.bitcoin.sipa.be",
+                "x49.dnsseed.bluematt.me",
+                "x49.dnsseed.bitcoin.dashjr.org",
+                "x49.seed.bitcoinstats.com",
                 "seed.bitcoin.jonasschnelli.ch",
                 "seed.btc.petertodd.org",
             ],

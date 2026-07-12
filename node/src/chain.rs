@@ -14,6 +14,7 @@ pub struct ChainState {
     pub best_block_height: u32,
     pub target_height: u32,
     pub header_cache: HashMap<[u8; 32], BlockHeader>,
+    pub block_hashes: Vec<[u8; 32]>,
 }
 
 impl ChainState {
@@ -23,6 +24,7 @@ impl ChainState {
             best_block_height: 0,
             target_height: 0,
             header_cache: HashMap::new(),
+            block_hashes: Vec::new(),
         }
     }
 
@@ -41,6 +43,7 @@ impl ChainState {
                 Ok(header) => {
                     let hash = header.get_hash();
                     self.header_cache.insert(hash, header);
+                    self.block_hashes.push(hash);
                     self.best_block_hash = hash;
                     loaded += 1;
                 }
@@ -77,6 +80,7 @@ impl ChainState {
             header.write_to_disk(&mut writer)?;
             
             self.header_cache.insert(hash, header.clone());
+            self.block_hashes.push(hash);
             self.best_block_hash = hash;
             self.best_block_height += 1;
             added += 1;

@@ -120,106 +120,20 @@ impl PeerManager {
             PeerMessage::JobCompleted { peer_id, job, result } => {
                 self.in_flight.remove(&peer_id);
                 
-                match result {
-                    JobResult::HeadersFetched { headers } => {
-                        let len = headers.len();
-                        if let Ok(added) = self.chain_state.save_new_headers(&headers) {
-                            self.tui_state.best_height = self.chain_state.best_block_height;
-                            self.tui_state.best_hash = self.chain_state.best_block_hash;
-                            self.log(format!("Saved {} new headers from peer {}", added, peer_id));
-                            
-                            // Continue syncing if we received a full batch
-                            if added > 0 && len == 2000 {
-                                self.job_queue.push_front(NetworkJob::FetchHeaders {
-                                    locator_hash: self.chain_state.get_locator_hash(self.network.clone()),
-                                });
-                            } else {
-                                // Sync is caught up, start fetching filter headers
-                                self.job_queue.push_back(NetworkJob::FetchCFHeaders {
-                                    start_height: 0, // In a real node, start from the last known good filter height
-                                    stop_hash: self.chain_state.best_block_hash.clone(),
-                                });
-                            }
-                        }
-                    }
-                    JobResult::BlockFetched { block } => {
-                        let hash = block.header.get_hash();
-                        self.log(format!("Fetched block {:x?} from peer {}", hash, peer_id));
-                        for tx in block.transactions {
-                            let mut is_ours = false;
-                            
-                            // 1. Remove spent UTXOs
-                            for input in &tx.tx_in {
-                                let prev_txid = input.prev_txid.hash;
-                                let prev_index = input.prev_txid.index;
-                                if let Some(pos) = self.tui_state.utxos.iter().position(|u| u.txid == prev_txid && u.index == prev_index) {
-                                    self.tui_state.utxos.remove(pos);
-                                    is_ours = true;
-                                }
-                            }
-
-                            // 2. Add new UTXOs
-                            let txid = tx.txid();
-                            for (index, out) in tx.tx_out.iter().enumerate() {
-                                if self.tracked_scripts.contains(&out.pk_script) {
-                                    is_ours = true;
-                                    self.tui_state.utxos.push(crate::tui::Utxo {
-                                        txid,
-                                        index: index as u32,
-                                        value: out.value as u64,
-                                    });
-                                }
-                            }
-
-                            if is_ours {
-                                self.tui_state.tx_count += 1;
-                                let mut txid_hex = String::with_capacity(64);
-                                for byte in txid.iter().rev() {
-                                    txid_hex.push_str(&format!("{:02x}", byte));
-                                }
-                                self.tui_state.txs.push(format!("TX MATCH: {}", txid_hex));
-                                if self.tui_state.txs.len() > 100 {
-                                    self.tui_state.txs.remove(0);
-                                }
-                            }
-                        }
-                    }
-                    JobResult::CFHeadersFetched { filter_hashes, start_height } => {
-                        self.log(format!("Fetched {} CFHeaders from peer {}", filter_hashes.len(), peer_id));
-                        let mut current_height = start_height;
-                        for chunk in filter_hashes.chunks(1000) {
-                            if let Some(last_hash) = chunk.last() {
-                                self.job_queue.push_back(NetworkJob::FetchCFilters {
-                                    start_height: current_height,
-                                    stop_hash: last_hash.clone(),
-                                });
-                            }
-                            current_height += chunk.len() as u32;
-                        }
-                    }
-                    JobResult::CFilterFetched { block_hash, filter_bytes } => {
-                        self.log(format!("Fetched CFilter for block {:x?} from peer {}", block_hash, peer_id));
-                        if let Ok(filter) = primitives::gcs::GCSFilter::new(&filter_bytes) {
-                            if filter.match_any(&block_hash, &self.tracked_scripts) {
-                                self.log(format!("Filter MATCH for block {:x?}! Fetching block...", block_hash));
-                                self.job_queue.push_back(NetworkJob::FetchBlock { hash: block_hash });
-                            }
-                        }
-                    }
-                    JobResult::TxBroadcasted => {
-                        // Successfully broadcast
-                    }
-                    JobResult::Failed(err) => {
-                        self.log(format!("Job failed on peer {}: {}", peer_id, err));
-                        self.job_queue.push_back(job); // Requeue at the end
-                    }
-                }
+                self.process_job_result(peer_id, result, Some(job));
                 
                 // Peer is idle again
                 if !self.idle_peers.contains(&peer_id) {
                     self.idle_peers.push(peer_id);
                     self.update_peer_status(peer_id, "Standby 🎧".to_string());
                 }
+            }
+            PeerMessage::IntermediateResult { peer_id, result } => {
+                // Update in_flight timestamp so watchdog doesn't kill active stream
+                if let Some((_, start_time)) = self.in_flight.get_mut(&peer_id) {
+                    *start_time = Instant::now();
+                }
+                self.process_job_result(peer_id, result, None);
             }
             PeerMessage::NewTransaction { tx } => {
                 self.tui_state.tx_count += 1;
@@ -231,6 +145,111 @@ impl PeerManager {
             }
             PeerMessage::LogInfo(info) => self.log(info),
             PeerMessage::LogError(err) => self.log(err),
+        }
+    }
+
+    fn process_job_result(&mut self, peer_id: usize, result: JobResult, job_opt: Option<NetworkJob>) {
+        match result {
+            JobResult::HeadersFetched { headers } => {
+                let len = headers.len();
+                if let Ok(added) = self.chain_state.save_new_headers(&headers) {
+                    self.tui_state.best_height = self.chain_state.best_block_height;
+                    self.tui_state.best_hash = self.chain_state.best_block_hash;
+                    self.log(format!("Saved {} new headers from peer {}", added, peer_id));
+                    
+                    // Continue syncing if we received a full batch
+                    if added > 0 && len == 2000 {
+                        self.job_queue.push_front(NetworkJob::FetchHeaders {
+                            locator_hash: self.chain_state.get_locator_hash(self.network.clone()),
+                        });
+                    } else {
+                        // Sync is caught up, start fetching filters directly
+                        let mut current_height = 1;
+                        for chunk in self.chain_state.block_hashes.chunks(1000) {
+                            if let Some(last_hash) = chunk.last() {
+                                self.job_queue.push_back(NetworkJob::FetchCFilters {
+                                    start_height: current_height,
+                                    stop_hash: last_hash.clone(),
+                                });
+                            }
+                            current_height += chunk.len() as u32;
+                        }
+                    }
+                }
+            }
+            JobResult::BlockFetched { block } => {
+                let hash = block.header.get_hash();
+                self.log(format!("Fetched block {:x?} from peer {}", hash, peer_id));
+                for tx in block.transactions {
+                    let mut is_ours = false;
+                    
+                    // 1. Remove spent UTXOs
+                    for input in &tx.tx_in {
+                        let prev_txid = input.prev_txid.hash;
+                        let prev_index = input.prev_txid.index;
+                        if let Some(pos) = self.tui_state.utxos.iter().position(|u| u.txid == prev_txid && u.index == prev_index) {
+                            self.tui_state.utxos.remove(pos);
+                            is_ours = true;
+                        }
+                    }
+
+                    // 2. Add new UTXOs
+                    let txid = tx.txid();
+                    for (index, out) in tx.tx_out.iter().enumerate() {
+                        if self.tracked_scripts.contains(&out.pk_script) {
+                            is_ours = true;
+                            self.tui_state.utxos.push(crate::tui::Utxo {
+                                txid,
+                                index: index as u32,
+                                value: out.value as u64,
+                            });
+                        }
+                    }
+
+                    if is_ours {
+                        self.tui_state.tx_count += 1;
+                        let mut txid_hex = String::with_capacity(64);
+                        for byte in txid.iter().rev() {
+                            txid_hex.push_str(&format!("{:02x}", byte));
+                        }
+                        self.tui_state.txs.push(format!("TX MATCH: {}", txid_hex));
+                        if self.tui_state.txs.len() > 100 {
+                            self.tui_state.txs.remove(0);
+                        }
+                    }
+                }
+            }
+            JobResult::CFHeadersFetched { filter_hashes, start_height } => {
+                self.log(format!("Fetched {} CFHeaders from peer {}", filter_hashes.len(), peer_id));
+                let mut current_height = start_height;
+                for chunk in filter_hashes.chunks(1000) {
+                    if let Some(last_hash) = chunk.last() {
+                        self.job_queue.push_back(NetworkJob::FetchCFilters {
+                            start_height: current_height,
+                            stop_hash: last_hash.clone(),
+                        });
+                    }
+                    current_height += chunk.len() as u32;
+                }
+            }
+            JobResult::CFilterFetched { block_hash, filter_bytes } => {
+                // self.log(format!("Fetched CFilter for block {:x?} from peer {}", block_hash, peer_id)); // Removed to avoid spam
+                if let Ok(filter) = primitives::gcs::GCSFilter::new(&filter_bytes) {
+                    if filter.match_any(&block_hash, &self.tracked_scripts) {
+                        self.log(format!("Filter MATCH for block {:x?}! Fetching block...", block_hash));
+                        self.job_queue.push_back(NetworkJob::FetchBlock { hash: block_hash });
+                    }
+                }
+            }
+            JobResult::TxBroadcasted => {
+                // Successfully broadcast
+            }
+            JobResult::Failed(err) => {
+                self.log(format!("Job failed on peer {}: {}", peer_id, err));
+                if let Some(job) = job_opt {
+                    self.job_queue.push_back(job); // Requeue at the end
+                }
+            }
         }
     }
 
@@ -282,7 +301,7 @@ impl PeerManager {
         let mut timed_out = Vec::new();
 
         for (&peer_id, (_, start_time)) in self.in_flight.iter() {
-            if now.duration_since(*start_time) > Duration::from_secs(15) {
+            if now.duration_since(*start_time) > Duration::from_secs(5) {
                 timed_out.push(peer_id);
             }
         }

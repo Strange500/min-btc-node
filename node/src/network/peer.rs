@@ -93,12 +93,22 @@ pub async fn run_worker(
                                 }
                             }
                             MessageCommand::CFilter(msg) => {
-                                if let Some(NetworkJob::FetchCFilters { .. }) = current_job {
-                                    let _ = manager_tx.send(PeerMessage::JobCompleted {
-                                        peer_id,
-                                        job: current_job.take().unwrap(),
-                                        result: JobResult::CFilterFetched { block_hash: msg.block_hash, filter_bytes: msg.filter_bytes },
-                                    });
+                                if let Some(NetworkJob::FetchCFilters { stop_hash, .. }) = current_job.clone() {
+                                    let is_last = msg.block_hash == stop_hash;
+                                    
+                                    if is_last {
+                                        let _ = manager_tx.send(PeerMessage::JobCompleted {
+                                            peer_id,
+                                            job: current_job.take().unwrap(),
+                                            result: JobResult::CFilterFetched { block_hash: msg.block_hash, filter_bytes: msg.filter_bytes },
+                                        });
+                                    } else {
+                                        // Intermediate filter result, keep job active
+                                        let _ = manager_tx.send(PeerMessage::IntermediateResult {
+                                            peer_id,
+                                            result: JobResult::CFilterFetched { block_hash: msg.block_hash, filter_bytes: msg.filter_bytes },
+                                        });
+                                    }
                                 }
                             }
                             MessageCommand::Verack => {

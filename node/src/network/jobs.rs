@@ -39,6 +39,10 @@ pub enum PeerMessage {
         job: NetworkJob,
         result: JobResult,
     },
+    IntermediateResult {
+        peer_id: usize,
+        result: JobResult,
+    },
     NewTransaction {
         tx: TxMessage,
     },
