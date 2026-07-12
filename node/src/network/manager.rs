@@ -15,6 +15,7 @@ pub struct PeerManager {
     network: Network,
     peer_rx: UnboundedReceiver<PeerMessage>,
     worker_txs: HashMap<usize, UnboundedSender<WorkerCommand>>,
+    peer_services: HashMap<usize, u64>,
     
     idle_peers: Vec<usize>,
     job_queue: VecDeque<NetworkJob>,
@@ -46,6 +47,7 @@ impl PeerManager {
             network,
             peer_rx,
             worker_txs: HashMap::new(),
+            peer_services: HashMap::new(),
             idle_peers: Vec::new(),
             job_queue: VecDeque::new(),
             in_flight: HashMap::new(),
@@ -83,8 +85,9 @@ impl PeerManager {
 
     fn handle_peer_message(&mut self, msg: PeerMessage) {
         match msg {
-            PeerMessage::Connected { peer_id, address, target_height, worker_tx } => {
+            PeerMessage::Connected { peer_id, address, target_height, services, worker_tx } => {
                 self.register_worker(peer_id, worker_tx);
+                self.peer_services.insert(peer_id, services);
                 if target_height > self.chain_state.target_height {
                     self.chain_state.target_height = target_height;
                     self.tui_state.target_height = target_height;
@@ -95,6 +98,7 @@ impl PeerManager {
             PeerMessage::Disconnected { peer_id } => {
                 self.idle_peers.retain(|&id| id != peer_id);
                 self.worker_txs.remove(&peer_id);
+                self.peer_services.remove(&peer_id);
                 self.tui_state.connected_peers.retain(|(id, _, _)| *id != peer_id);
                 
                 if let Some((job, _)) = self.in_flight.remove(&peer_id) {
@@ -187,8 +191,21 @@ impl PeerManager {
     }
 
     fn assign_jobs(&mut self) {
+        let mut unassigned = VecDeque::new();
         while let Some(job) = self.job_queue.pop_front() {
-            if let Some(peer_id) = self.idle_peers.pop() {
+            let mut assigned = false;
+            let requires_cf = matches!(&job, NetworkJob::FetchCFHeaders { .. } | NetworkJob::FetchCFilters { .. });
+            
+            for i in 0..self.idle_peers.len() {
+                let peer_id = self.idle_peers[i];
+                let services = self.peer_services.get(&peer_id).copied().unwrap_or(0);
+                
+                if requires_cf && (services & primitives::network::NODE_COMPACT_FILTERS) == 0 {
+                    continue;
+                }
+                
+                self.idle_peers.remove(i);
+                
                 if let Some(tx) = self.worker_txs.get(&peer_id) {
                     if tx.send(WorkerCommand::ExecuteJob(job.clone())).is_ok() {
                         self.in_flight.insert(peer_id, (job.clone(), Instant::now()));
@@ -200,18 +217,19 @@ impl PeerManager {
                             NetworkJob::FetchCFilters { .. } => "Checking Filter 🔎".to_string(),
                         };
                         self.update_peer_status(peer_id, status);
-                    } else {
-                        // Worker dropped, requeue job
-                        self.job_queue.push_front(job);
+                        assigned = true;
+                        break;
                     }
-                } else {
-                    self.job_queue.push_front(job);
                 }
-            } else {
-                // No idle peers, requeue and wait
-                self.job_queue.push_front(job);
-                break;
             }
+            
+            if !assigned {
+                unassigned.push_back(job);
+            }
+        }
+        
+        while let Some(job) = unassigned.pop_back() {
+            self.job_queue.push_front(job);
         }
     }
 

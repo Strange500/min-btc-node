@@ -25,6 +25,7 @@ pub enum PeerMessage {
         peer_id: usize,
         address: String,
         target_height: u32,
+        services: u64,
         worker_tx: tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
     },
     Disconnected {

@@ -26,18 +26,6 @@ pub async fn run_worker(
     let mut buffer = [0u8; 4096];
     let mut pending_bytes = Vec::new();
     let mut target_height = 0;
-    
-    // Handshake loop: Wait for Verack and Version
-    // For simplicity, we just notify connected and then parse everything in the main loop
-    let _ = manager_tx.send(PeerMessage::Connected {
-        peer_id,
-        address: target_peer.to_string(),
-        target_height: 0,
-        worker_tx: worker_tx.clone(),
-    });
-    
-    // Tell manager we are ready
-    manager_tx.send(PeerMessage::Idle { peer_id }).ok();
 
     let mut current_job: Option<NetworkJob> = None;
 
@@ -63,6 +51,7 @@ pub async fn run_worker(
                                     peer_id,
                                     address: target_peer.to_string(),
                                     target_height,
+                                    services: v.services,
                                     worker_tx: worker_tx.clone(),
                                 });
                                 let verack = MessageCommand::Verack;
@@ -112,14 +101,12 @@ pub async fn run_worker(
                                     });
                                 }
                             }
-                            MessageCommand::Inv(msg) => {
-                                // Auto-respond with GetData for anything we don't have
-                                if !msg.inventory.is_empty() {
-                                    let getdata = MessageCommand::GetData(primitives::messages::GetDataMessage {
-                                        inventory: msg.inventory,
-                                    });
-                                    stream.write_all(&getdata.encode()?.encode(network.clone())).await?;
-                                }
+                            MessageCommand::Verack => {
+                                let _ = manager_tx.send(PeerMessage::Idle { peer_id });
+                            }
+                            MessageCommand::Inv(_msg) => {
+                                // SPV nodes shouldn't blindly auto-respond to Inv with GetData.
+                                // It causes us to download all unconfirmed transactions and disconnects us for spam.
                             }
                             _ => {}
                         }
