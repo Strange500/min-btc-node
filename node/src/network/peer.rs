@@ -84,11 +84,11 @@ pub async fn run_worker(
                                 }
                             }
                             MessageCommand::CFHeaders(msg) => {
-                                if let Some(NetworkJob::FetchCFHeaders { .. }) = current_job {
+                                if let Some(NetworkJob::FetchCFHeaders { start_height, .. }) = current_job {
                                     let _ = manager_tx.send(PeerMessage::JobCompleted {
                                         peer_id,
                                         job: current_job.take().unwrap(),
-                                        result: JobResult::CFHeadersFetched { filter_hashes: msg.filter_hashes },
+                                        result: JobResult::CFHeadersFetched { filter_hashes: msg.filter_hashes, start_height },
                                     });
                                 }
                             }

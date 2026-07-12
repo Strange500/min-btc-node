@@ -42,6 +42,7 @@ impl PeerManager {
             connected_peers: Vec::new(),
             logs: Vec::new(),
             txs: Vec::new(),
+            utxos: Vec::new(),
         };
 
         Self {
@@ -146,29 +147,54 @@ impl PeerManager {
                         self.log(format!("Fetched block {:x?} from peer {}", hash, peer_id));
                         for tx in block.transactions {
                             let mut is_ours = false;
-                            for out in &tx.tx_out {
-                                if self.tracked_scripts.contains(&out.pk_script) {
+                            
+                            // 1. Remove spent UTXOs
+                            for input in &tx.tx_in {
+                                let prev_txid = input.prev_txid.hash;
+                                let prev_index = input.prev_txid.index;
+                                if let Some(pos) = self.tui_state.utxos.iter().position(|u| u.txid == prev_txid && u.index == prev_index) {
+                                    self.tui_state.utxos.remove(pos);
                                     is_ours = true;
-                                    break;
                                 }
                             }
+
+                            // 2. Add new UTXOs
+                            let txid = tx.txid();
+                            for (index, out) in tx.tx_out.iter().enumerate() {
+                                if self.tracked_scripts.contains(&out.pk_script) {
+                                    is_ours = true;
+                                    self.tui_state.utxos.push(crate::tui::Utxo {
+                                        txid,
+                                        index: index as u32,
+                                        value: out.value as u64,
+                                    });
+                                }
+                            }
+
                             if is_ours {
                                 self.tui_state.tx_count += 1;
-                                self.tui_state.txs.push(format!("TX MATCH: {:?}", tx));
+                                let mut txid_hex = String::with_capacity(64);
+                                for byte in txid.iter().rev() {
+                                    txid_hex.push_str(&format!("{:02x}", byte));
+                                }
+                                self.tui_state.txs.push(format!("TX MATCH: {}", txid_hex));
                                 if self.tui_state.txs.len() > 100 {
                                     self.tui_state.txs.remove(0);
                                 }
                             }
                         }
                     }
-                    JobResult::CFHeadersFetched { filter_hashes } => {
+                    JobResult::CFHeadersFetched { filter_hashes, start_height } => {
                         self.log(format!("Fetched {} CFHeaders from peer {}", filter_hashes.len(), peer_id));
-                        if let Some(last_hash) = filter_hashes.last() {
-                            // After we get the filter headers, we request the actual filters
-                            self.job_queue.push_back(NetworkJob::FetchCFilters {
-                                start_height: 0, // Simplified: fetch from 0 to the latest hash we got
-                                stop_hash: last_hash.clone(),
-                            });
+                        let mut current_height = start_height;
+                        for chunk in filter_hashes.chunks(1000) {
+                            if let Some(last_hash) = chunk.last() {
+                                self.job_queue.push_back(NetworkJob::FetchCFilters {
+                                    start_height: current_height,
+                                    stop_hash: last_hash.clone(),
+                                });
+                            }
+                            current_height += chunk.len() as u32;
                         }
                     }
                     JobResult::CFilterFetched { block_hash, filter_bytes } => {

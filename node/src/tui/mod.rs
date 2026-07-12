@@ -22,6 +22,14 @@ pub struct TuiState {
     pub connected_peers: Vec<(usize, String, String)>,
     pub logs: Vec<String>,
     pub txs: Vec<String>,
+    pub utxos: Vec<Utxo>,
+}
+
+#[derive(Clone)]
+pub struct Utxo {
+    pub txid: [u8; 32],
+    pub index: u32,
+    pub value: u64,
 }
 
 pub async fn run_tui(mut state_rx: watch::Receiver<TuiState>) -> Result<(), io::Error> {
@@ -62,9 +70,13 @@ pub async fn run_tui(mut state_rx: watch::Receiver<TuiState>) -> Result<(), io::
                 hash_hex.push_str(&format!("{:02x}", byte));
             }
 
-            let chain_text = format!("Hauteur: {} | Cible: {} | Txs Vues: {} | Dernier Hash: {}", state.best_height, state.target_height, state.tx_count, hash_hex);
+            let total_satoshis: u64 = state.utxos.iter().map(|u| u.value).sum();
+            let btc_balance = total_satoshis as f64 / 100_000_000.0;
+
+            let chain_text = format!("Hauteur: {} | Cible: {} | Solde: {:.8} BTC ({} UTXOs) | Txs: {}", 
+                state.best_height, state.target_height, btc_balance, state.utxos.len(), state.tx_count);
             let chain_block = Paragraph::new(chain_text)
-                .block(Block::default().title(" État de la Chaîne ").borders(Borders::ALL).style(Style::default().fg(Color::Cyan)));
+                .block(Block::default().title(" État de la Chaîne & Portefeuille ").borders(Borders::ALL).style(Style::default().fg(Color::Cyan)));
             f.render_widget(chain_block, header_chunks[1]);
 
             let ratio = if state.target_height > 0 {

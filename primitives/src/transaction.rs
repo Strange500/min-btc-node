@@ -110,6 +110,10 @@ impl TxMessage {
         buf
     }
 
+    pub fn txid(&self) -> [u8; 32] {
+        double_sha256(&self.encode())
+    }
+
     pub fn encode_legacy(&self, buf: &mut Vec<u8>) {
         buf.extend_from_slice(&self.version.to_le_bytes());
         let _ = write_varint(buf, self.tx_in.len() as u64);
