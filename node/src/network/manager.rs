@@ -23,6 +23,7 @@ pub struct PeerManager {
     
     tui_tx: watch::Sender<TuiState>,
     tui_state: TuiState,
+    tracked_scripts: Vec<Vec<u8>>,
 }
 
 impl PeerManager {
@@ -31,6 +32,7 @@ impl PeerManager {
         network: Network,
         peer_rx: UnboundedReceiver<PeerMessage>,
         tui_tx: watch::Sender<TuiState>,
+        tracked_scripts: Vec<Vec<u8>>,
     ) -> Self {
         let tui_state = TuiState {
             best_height: chain_state.best_block_height,
@@ -53,6 +55,7 @@ impl PeerManager {
             in_flight: HashMap::new(),
             tui_tx,
             tui_state,
+            tracked_scripts,
         }
     }
 
@@ -140,7 +143,23 @@ impl PeerManager {
                     }
                     JobResult::BlockFetched { block } => {
                         let hash = block.header.get_hash();
-                        self.log(format!("Fetched block {:x?} from peer {}, discarding (SPV mode)", hash, peer_id));
+                        self.log(format!("Fetched block {:x?} from peer {}", hash, peer_id));
+                        for tx in block.transactions {
+                            let mut is_ours = false;
+                            for out in &tx.tx_out {
+                                if self.tracked_scripts.contains(&out.pk_script) {
+                                    is_ours = true;
+                                    break;
+                                }
+                            }
+                            if is_ours {
+                                self.tui_state.tx_count += 1;
+                                self.tui_state.txs.push(format!("TX MATCH: {:?}", tx));
+                                if self.tui_state.txs.len() > 100 {
+                                    self.tui_state.txs.remove(0);
+                                }
+                            }
+                        }
                     }
                     JobResult::CFHeadersFetched { filter_hashes } => {
                         self.log(format!("Fetched {} CFHeaders from peer {}", filter_hashes.len(), peer_id));
@@ -155,10 +174,9 @@ impl PeerManager {
                     JobResult::CFilterFetched { block_hash, filter_bytes } => {
                         self.log(format!("Fetched CFilter for block {:x?} from peer {}", block_hash, peer_id));
                         if let Ok(filter) = primitives::gcs::GCSFilter::new(&filter_bytes) {
-                            let dummy_addresses: Vec<Vec<u8>> = vec![]; // We would fetch this from our wallet
-                            if filter.match_any(&block_hash, &dummy_addresses) {
-                                self.log(format!("Filter MATCH for block {:x?}!", block_hash));
-                                // Self::job_queue.push_back(NetworkJob::FetchBlock { hash: block_hash });
+                            if filter.match_any(&block_hash, &self.tracked_scripts) {
+                                self.log(format!("Filter MATCH for block {:x?}! Fetching block...", block_hash));
+                                self.job_queue.push_back(NetworkJob::FetchBlock { hash: block_hash });
                             }
                         }
                     }

@@ -78,10 +78,84 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (tui_tx, tui_rx) = watch::channel(tui::TuiState::default());
 
+    use bitcoin::bip32::{Xpub, DerivationPath};
+    use bitcoin::secp256k1::Secp256k1;
+    use bitcoin::{Address, Network as BtcNetwork, CompressedPublicKey};
+    use std::str::FromStr;
+
+    let secp = Secp256k1::new();
+    let btc_network = match args.network {
+        CliNetwork::Mainnet => BtcNetwork::Bitcoin,
+        CliNetwork::Signet => BtcNetwork::Signet,
+        CliNetwork::Regtest => BtcNetwork::Regtest,
+    };
+
+    let mut tracked_scripts = Vec::new();
+    for mut addr_str in args.address {
+        let mut addr_str = addr_str.replace("$", "s");
+
+        let mut xpub_str = addr_str.clone();
+        if addr_str.starts_with("zpub") || addr_str.starts_with("ypub") || addr_str.starts_with("vpub") || addr_str.starts_with("upub") {
+            if let Ok(decoded) = bs58::decode(&addr_str).with_check(None).into_vec() {
+                if decoded.len() == 78 {
+                    let mut xpub_bytes = decoded.clone();
+                    // Replace version bytes with standard mainnet xpub (0x0488B21E)
+                    xpub_bytes[0] = 0x04;
+                    xpub_bytes[1] = 0x88;
+                    xpub_bytes[2] = 0xB2;
+                    xpub_bytes[3] = 0x1E;
+                    xpub_str = bs58::encode(xpub_bytes).with_check().into_string();
+                }
+            }
+        }
+
+        // Try to parse as Xpub/Ypub/Zpub
+        if let Ok(xpub) = Xpub::from_str(&xpub_str) {
+            let _ = event_tx.send(PeerMessage::LogInfo(format!("Tracking Xpub: {} (deriving first 20 addresses)", addr_str)));
+            // Derive the first 20 receive addresses: m/0/i
+            for i in 0..20 {
+                let path = DerivationPath::from_str(&format!("m/0/{}", i)).unwrap();
+                if let Ok(child) = xpub.derive_pub(&secp, &path) {
+                    if let Ok(compressed) = CompressedPublicKey::from_slice(&child.public_key.serialize()) {
+                        // zpub implies Native Segwit P2WPKH
+                        let addr = Address::p2wpkh(&compressed, btc_network);
+                        tracked_scripts.push(addr.script_pubkey().to_bytes());
+                    }
+                }
+            }
+            // Derive the first 20 change addresses: m/1/i
+            for i in 0..20 {
+                let path = DerivationPath::from_str(&format!("m/1/{}", i)).unwrap();
+                if let Ok(child) = xpub.derive_pub(&secp, &path) {
+                    if let Ok(compressed) = CompressedPublicKey::from_slice(&child.public_key.serialize()) {
+                        let addr = Address::p2wpkh(&compressed, btc_network);
+                        tracked_scripts.push(addr.script_pubkey().to_bytes());
+                    }
+                }
+            }
+        } 
+        // Try to parse as single standard address
+        else if let Ok(address) = Address::from_str(&addr_str) {
+            if let Ok(checked) = address.require_network(btc_network) {
+                tracked_scripts.push(checked.script_pubkey().to_bytes());
+                let _ = event_tx.send(PeerMessage::LogInfo(format!("Tracking address {}", addr_str)));
+            } else {
+                let _ = event_tx.send(PeerMessage::LogError(format!("Address network mismatch: {}", addr_str)));
+            }
+        } 
+        // Fallback to our custom parser (if any)
+        else if let Some(script) = primitives::address::address_to_script(&addr_str) {
+            tracked_scripts.push(script);
+            let _ = event_tx.send(PeerMessage::LogInfo(format!("Tracking legacy address {}", addr_str)));
+        } else {
+            let _ = event_tx.send(PeerMessage::LogError(format!("Invalid or unsupported address: {}", addr_str)));
+        }
+    }
+
     let _ = event_tx.send(PeerMessage::LogInfo(initial_msg));
     
     // Spawn Manager Actor
-    let mut manager = PeerManager::new(chain_state, network.clone(), event_rx, tui_tx);
+    let mut manager = PeerManager::new(chain_state, network.clone(), event_rx, tui_tx, tracked_scripts);
     let manager_tx = event_tx.clone();
     
     tokio::spawn(async move {
