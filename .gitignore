@@ -5,3 +5,4 @@ sync_state.dat
 blocks.dat
 /wallet_scan.sqlite3
 /wallet_scan.sqlite3-*
+/wallet.lock

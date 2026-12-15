@@ -1,12 +1,12 @@
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use primitives::network::Network;
 
 use crate::network::jobs::{JobResult, NetworkJob, PeerMessage, WorkerCommand};
-use crate::network::packet::Packet;
+use crate::network::packet::{MAX_PAYLOAD_BYTES, Packet};
 use crate::network::protocol::MessageCommand;
 
 pub async fn run_worker(
@@ -17,11 +17,14 @@ pub async fn run_worker(
     manager_tx: UnboundedSender<PeerMessage>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (worker_tx, mut worker_rx) = unbounded_channel();
-    
+
     // Initial Handshake: Send Version
-    let version_message = MessageCommand::Version(primitives::messages::VersionMessage::new(network.clone()));
+    let version_message =
+        MessageCommand::Version(primitives::messages::VersionMessage::new(network.clone()));
     let version_packet = version_message.encode()?;
-    stream.write_all(&version_packet.encode(network.clone())).await?;
+    stream
+        .write_all(&version_packet.encode(network.clone()))
+        .await?;
 
     let mut buffer = [0u8; 4096];
     let mut pending_bytes = Vec::new();
@@ -36,16 +39,16 @@ pub async fn run_worker(
                     Ok(n) => n,
                     Err(e) => return Err(e.into()),
                 };
-                
+
                 pending_bytes.extend_from_slice(&buffer[..n]);
 
                 while let Some((packet, consumed)) = Packet::parse(&pending_bytes, network.clone()) {
                     pending_bytes.drain(0..consumed);
-                    
+
                     if let Some(message) = MessageCommand::from_packet(&packet) {
                         match message {
                             MessageCommand::Version(v) => {
-                                let target_height = v.start_height as u32;
+                                let target_height = v.start_height.max(0) as u32;
                                 let _ = manager_tx.send(PeerMessage::Connected {
                                     peer_id,
                                     address: target_peer.to_string(),
@@ -80,11 +83,11 @@ pub async fn run_worker(
                                 }
                             }
                             MessageCommand::CFHeaders(msg) => {
-                                if let Some(NetworkJob::FetchCFHeaders { start_height, .. }) = current_job {
+                                if let Some(NetworkJob::FetchCFHeaders { .. }) = current_job {
                                     current_job = None;
                                     let _ = manager_tx.send(PeerMessage::JobCompleted {
                                         peer_id,
-                                        result: JobResult::CFHeadersFetched { filter_hashes: msg.filter_hashes, start_height },
+                                        result: JobResult::CFHeadersFetched(msg),
                                     });
                                 }
                             }
@@ -114,21 +117,29 @@ pub async fn run_worker(
                         }
                     }
                 }
+                if pending_bytes.len() > MAX_PAYLOAD_BYTES + 24 {
+                    return Err("Bitcoin P2P receive buffer limit exceeded".into());
+                }
             }
             cmd_opt = worker_rx.recv() => {
                 let cmd = match cmd_opt {
                     Some(c) => c,
                     None => break, // Channel closed
                 };
-                
+
                 match cmd {
                     WorkerCommand::Disconnect => {
                         break;
                     }
                     WorkerCommand::ExecuteJob(job) => {
                         let request = match &job {
-                            NetworkJob::FetchHeaders { locator_hash } => {
-                                MessageCommand::GetHeaders(primitives::messages::GetHeadersMessage::new(*locator_hash))
+                            NetworkJob::FetchHeaders { locator } => {
+                                MessageCommand::GetHeaders(primitives::messages::GetHeadersMessage {
+                                    version: primitives::network::PROTOCOL_VERSION as u32,
+                                    hash_count: locator.len() as u64,
+                                    block_locator_hashes: locator.clone(),
+                                    stop_hash: [0; 32],
+                                })
                             }
                             NetworkJob::FetchBlock { hash, .. } => {
                                 MessageCommand::GetData(primitives::messages::GetDataMessage {

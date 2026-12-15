@@ -1,19 +1,33 @@
-use primitives::messages::{BlockHeader, BlockMessage, TxMessage};
+use crate::watch_profile::WatchRequest;
+use primitives::messages::{BlockHeader, BlockMessage, CFHeadersMessage, TxMessage};
 
 #[derive(Debug, Clone)]
 pub enum NetworkJob {
-    FetchHeaders { locator_hash: [u8; 32] },
-    FetchBlock { height: u32, hash: [u8; 32] },
-    BroadcastTx { tx: TxMessage },
-    FetchCFHeaders { start_height: u32, stop_hash: [u8; 32] },
-    FetchCFilters { start_height: u32, stop_hash: [u8; 32] },
+    FetchHeaders {
+        locator: Vec<[u8; 32]>,
+    },
+    FetchBlock {
+        height: u32,
+        hash: [u8; 32],
+    },
+    BroadcastTx {
+        tx: TxMessage,
+    },
+    FetchCFHeaders {
+        start_height: u32,
+        stop_hash: [u8; 32],
+    },
+    FetchCFilters {
+        start_height: u32,
+        stop_hash: [u8; 32],
+    },
 }
 
 #[derive(Debug)]
 pub enum JobResult {
     HeadersFetched { headers: Vec<BlockHeader> },
     BlockFetched { block: BlockMessage },
-    CFHeadersFetched { filter_hashes: Vec<[u8; 32]>, start_height: u32 },
+    CFHeadersFetched(CFHeadersMessage),
     TxBroadcasted,
 }
 
@@ -41,6 +55,7 @@ pub enum PeerMessage {
         block_hash: [u8; 32],
         filter_bytes: Vec<u8>,
     },
+    WatchRequested(WatchRequest),
     DiscoveryFailed(String),
     LogInfo(String),
     LogError(String),

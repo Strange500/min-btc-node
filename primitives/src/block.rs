@@ -12,7 +12,7 @@ impl BlockMessage {
     pub fn read(reader: &mut impl Read) -> io::Result<Self> {
         let header = BlockHeader::read_from_disk(reader)?;
         let tx_count = read_varint(reader)?;
-        let mut transactions = Vec::with_capacity(tx_count as usize);
+        let mut transactions = Vec::new();
         for _ in 0..tx_count {
             transactions.push(TxMessage::read(reader)?);
         }

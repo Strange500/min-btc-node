@@ -155,6 +155,9 @@ pub use crate::block::{BlockHeader, BlockMessage};
 impl HeadersMessage {
     pub fn read(reader: &mut impl Read) -> io::Result<Self> {
         let count = read_varint(reader)?;
+        if count > 2000 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "too many block headers"));
+        }
         let mut headers = Vec::with_capacity(count as usize);
         for _ in 0..count {
             let header = BlockHeader::read(reader)?;
@@ -445,7 +448,7 @@ impl GetCFHeadersMessage {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CFHeadersMessage {
     pub filter_type: u8,
     pub stop_hash: [u8; 32],
@@ -466,6 +469,9 @@ impl CFHeadersMessage {
         reader.read_exact(&mut previous_filter_header)?;
 
         let count = read_varint(reader)?;
+        if count > 2000 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "too many compact filter hashes"));
+        }
         let mut filter_hashes = Vec::with_capacity(count as usize);
         for _ in 0..count {
             let mut hash = [0u8; 32];
@@ -510,6 +516,9 @@ impl CFilterMessage {
         reader.read_exact(&mut block_hash)?;
 
         let count = read_varint(reader)?;
+        if count > 256 * 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "compact filter is too large"));
+        }
         let mut filter_bytes = vec![0u8; count as usize];
         reader.read_exact(&mut filter_bytes)?;
 
