@@ -15,12 +15,12 @@ use crate::tui::TuiState;
 use crate::wallet::{ScanStore, WalletState};
 
 const FILTER_BATCH_SIZE: u32 = 1000;
-const FILTER_BATCH_WINDOW: usize = 3;
+const FILTER_BATCHES_PER_PEER: usize = 3;
 
 struct FilterBatch {
     end_height: u32,
     next_filter_height: u32,
-    matches: VecDeque<[u8; 32]>,
+    matches: VecDeque<(u32, [u8; 32])>,
     block_pending: bool,
 }
 
@@ -50,6 +50,7 @@ pub struct PeerManager {
     tui_state: TuiState,
     tracked_scripts: Vec<Vec<u8>>,
     scan_from_height: u32,
+    peer_limit: usize,
     next_batch_height: u32,
     batches: BTreeMap<u32, FilterBatch>,
     wallet: WalletState,
@@ -64,16 +65,20 @@ impl PeerManager {
         tui_tx: watch::Sender<TuiState>,
         tracked_scripts: Vec<Vec<u8>>,
         scan_from_height: u32,
+        peer_limit: usize,
     ) -> Self {
         let tui_state = TuiState {
+            network: match network {
+                Network::Mainnet => "Mainnet",
+                Network::Signet => "Signet",
+                Network::Regtest => "Regtest",
+            },
+            tracking: !tracked_scripts.is_empty(),
+            scan_from: scan_from_height,
+            peer_limit,
             best_height: chain_state.best_block_height,
             target_height: chain_state.target_height,
-            best_hash: chain_state.best_block_hash,
-            tx_count: 0,
-            connected_peers: Vec::new(),
-            logs: Vec::new(),
-            txs: Vec::new(),
-            utxos: Vec::new(),
+            ..TuiState::default()
         };
 
         Self {
@@ -89,6 +94,7 @@ impl PeerManager {
             tui_state,
             tracked_scripts,
             scan_from_height,
+            peer_limit,
             next_batch_height: scan_from_height,
             batches: BTreeMap::new(),
             wallet: WalletState::default(),
@@ -102,6 +108,10 @@ impl PeerManager {
 
     pub async fn run(mut self) {
         let mut watchdog = tokio::time::interval(Duration::from_secs(5));
+        let mut display_tick = tokio::time::interval(Duration::from_millis(250));
+        display_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let refresh_delay = Duration::from_secs(30);
+        let mut refresh = tokio::time::interval_at(Instant::now() + refresh_delay, refresh_delay);
 
         // Initial sync request
         self.job_queue.push_back(NetworkJob::FetchHeaders {
@@ -118,24 +128,64 @@ impl PeerManager {
                 _ = watchdog.tick() => {
                     self.check_timeouts();
                 }
+                _ = display_tick.tick() => {
+                    self.publish_wallet_progress();
+                    continue;
+                }
+                _ = refresh.tick() => {
+                    self.refresh_headers();
+                }
             }
 
             self.assign_jobs();
-            let _ = self.tui_tx.send(self.tui_state.clone());
+            self.publish_wallet_progress();
         }
+    }
+
+    fn refresh_headers(&mut self) {
+        let header_job_pending = self.job_queue.iter().chain(self.in_flight.values().map(|(job, _)| job))
+            .any(|job| matches!(job, NetworkJob::FetchHeaders { .. }));
+        if !self.batches.is_empty() || header_job_pending {
+            return;
+        }
+
+        self.job_queue.push_back(NetworkJob::FetchHeaders {
+            locator_hash: self.chain_state.get_locator_hash(self.network),
+        });
+    }
+
+    fn publish_wallet_progress(&mut self) {
+        let committed = self.tui_state.scanned_through
+            .map_or(0, |height| height.saturating_sub(self.scan_from_height - 1));
+        self.tui_state.filters_checked = committed + self.batches.iter()
+            .map(|(&start, batch)| batch.next_filter_height - start)
+            .sum::<u32>();
+        self.tui_state.verifying_blocks = self.batches.first_key_value()
+            .is_some_and(|(_, batch)| batch.block_pending);
+        self.tui_state.filter_peers = self.peer_services.values()
+            .filter(|&&services| services & primitives::network::NODE_COMPACT_FILTERS != 0)
+            .count();
+        let _ = self.tui_tx.send_if_modified(|previous| {
+            if *previous == self.tui_state {
+                return false;
+            }
+            previous.clone_from(&self.tui_state);
+            true
+        });
     }
 
     // Returns whether the event may need job dispatch or a TUI update.
     fn handle_peer_message(&mut self, msg: PeerMessage) -> bool {
         match msg {
             PeerMessage::Connected { peer_id, address, target_height, services, worker_tx } => {
+                self.tui_state.network_error = None;
                 self.register_worker(peer_id, worker_tx);
                 self.peer_services.insert(peer_id, services);
                 if target_height > self.chain_state.target_height {
                     self.chain_state.target_height = target_height;
                     self.tui_state.target_height = target_height;
                 }
-                self.tui_state.connected_peers.push((peer_id, address, "Connecté 🤝".to_string()));
+                self.tui_state.connected_peers.push((peer_id, address, "Connecté".to_string()));
                 self.log(format!("Peer {} connected", peer_id));
             }
             PeerMessage::Disconnected { peer_id } => {
@@ -152,7 +202,7 @@ impl PeerManager {
                 let Some((job, _)) = self.in_flight.get(&peer_id) else {
                     return false;
                 };
-                if let (NetworkJob::FetchBlock { hash }, JobResult::BlockFetched { block }) =
+                if let (NetworkJob::FetchBlock { hash, .. }, JobResult::BlockFetched { block }) =
                     (job, &result)
                 {
                     let merkle_root = bitcoin::merkle_tree::calculate_root(
@@ -165,57 +215,59 @@ impl PeerManager {
                         return true;
                     }
                 }
-                self.in_flight.remove(&peer_id);
+                let (job, _) = self.in_flight.remove(&peer_id).expect("peer had a job");
                 self.mark_idle(peer_id);
-                self.process_job_result(peer_id, result);
+                self.process_job_result(peer_id, job, result);
             }
             PeerMessage::FilterReceived { peer_id, block_hash, filter_bytes } => {
                 return self.receive_filter(peer_id, block_hash, &filter_bytes);
             }
-            PeerMessage::NewTransaction { tx } => {
-                self.tui_state.tx_count += 1;
-                let tx_str = format!("TX: {:?}", tx); // Very simplified for now, will map properly later
-                self.tui_state.txs.push(tx_str);
-                if self.tui_state.txs.len() > 100 {
-                    self.tui_state.txs.remove(0);
-                }
-            }
             PeerMessage::LogInfo(info) => self.log(info),
             PeerMessage::LogError(err) => self.log(err),
+            PeerMessage::DiscoveryFailed(error) => {
+                self.tui_state.network_error = Some(error.clone());
+                self.log(error);
+            }
         }
         true
     }
 
-    fn process_job_result(&mut self, peer_id: usize, result: JobResult) {
+    fn process_job_result(&mut self, peer_id: usize, job: NetworkJob, result: JobResult) {
         match result {
             JobResult::HeadersFetched { headers } => {
                 let len = headers.len();
-                if let Ok(added) = self.chain_state.save_new_headers(&headers) {
-                    self.tui_state.best_height = self.chain_state.best_block_height;
-                    self.tui_state.best_hash = self.chain_state.best_block_hash;
-                    self.log(format!("Saved {} new headers from peer {}", added, peer_id));
-                    
-                    // Continue syncing if we received a full batch
-                    if added > 0 && len == 2000 {
-                        self.job_queue.push_front(NetworkJob::FetchHeaders {
-                            locator_hash: self.chain_state.get_locator_hash(self.network.clone()),
-                        });
-                    } else {
-                        self.start_filter_scan(Path::new("wallet_scan.sqlite3"));
+                let added = match self.chain_state.save_new_headers(&headers) {
+                    Ok(added) => added,
+                    Err(error) => {
+                        self.tui_state.headers_ready = false;
+                        self.log(format!("Échec de la synchronisation des en-têtes ({error})"));
+                        return;
                     }
+                };
+                self.tui_state.best_height = self.chain_state.best_block_height;
+                if added > 0 {
+                    self.log(format!("{added} en-tête(s) reçu(s) du pair {peer_id}"));
+                }
+
+                self.tui_state.headers_ready = added == 0 || len < 2000;
+                if !self.tui_state.headers_ready {
+                    self.refresh_headers();
+                } else if !self.tui_state.scan_started {
+                    self.start_filter_scan(Path::new("wallet_scan.sqlite3"));
+                } else if self.tui_state.tracking {
+                    self.queue_filter_batches();
                 }
             }
             JobResult::BlockFetched { block } => {
+                let NetworkJob::FetchBlock { height, .. } = job else {
+                    return;
+                };
                 let Some(mut batch) = self.batches.first_entry() else {
                     return;
                 };
                 batch.get_mut().block_pending = false;
-                let matches = self.wallet.apply_block(block, &self.tracked_scripts);
-                self.tui_state.tx_count += matches.len() as u64;
-                self.tui_state.txs.extend(matches);
-                let excess = self.tui_state.txs.len().saturating_sub(100);
-                self.tui_state.txs.drain(..excess);
-                self.tui_state.utxos.clone_from(&self.wallet.utxos);
+                self.wallet.apply_block(height, block, &self.tracked_scripts);
+                self.update_wallet_view();
                 self.advance_filter_scan();
             }
             JobResult::CFHeadersFetched { filter_hashes, start_height } => {
@@ -233,33 +285,44 @@ impl PeerManager {
             return;
         }
 
+        self.tui_state.scan_started = true;
         match ScanStore::open(path, self.network, &self.tracked_scripts, self.scan_from_height) {
             Ok(store) => {
                 match store.load(&self.chain_state.block_hashes) {
                     Ok(Some((height, wallet))) => {
                         self.next_batch_height = height + 1;
-                        self.tui_state.tx_count += wallet.tx_count;
-                        let live_txs = std::mem::take(&mut self.tui_state.txs);
-                        self.tui_state.txs.clone_from(&wallet.recent_transactions);
-                        self.tui_state.txs.extend(live_txs);
-                        let excess = self.tui_state.txs.len().saturating_sub(100);
-                        self.tui_state.txs.drain(..excess);
-                        self.tui_state.utxos.clone_from(&wallet.utxos);
+                        self.tui_state.scanned_through = Some(height);
                         self.wallet = wallet;
-                        self.log(format!("Restored wallet scan through block {}", height));
+                        self.update_wallet_view();
+                        self.log(format!("Analyse reprise après le bloc {height}"));
                     }
                     Ok(None) => {}
-                    Err(error) => self.log(format!("Cannot restore wallet scan: {}", error)),
+                    Err(error) => self.persistence_failed(format!("Reprise du portefeuille impossible ({error})")),
                 }
                 self.scan_store = Some(store);
             }
-            Err(error) => self.log(format!("Wallet scan persistence unavailable: {}", error)),
+            Err(error) => self.persistence_failed(format!("Sauvegarde du portefeuille indisponible ({error})")),
         }
         self.queue_filter_batches();
     }
 
+    fn update_wallet_view(&mut self) {
+        self.tui_state.balance_sats = Some(self.wallet.utxos.iter().map(|utxo| utxo.value).sum());
+        self.tui_state.wallet_tx_count = self.wallet.tx_count;
+        self.tui_state.activity.clone_from(&self.wallet.recent_transactions);
+        self.tui_state.last_received.clone_from(&self.wallet.last_received);
+    }
+
+    fn persistence_failed(&mut self, message: String) {
+        self.tui_state.persistence_issue = true;
+        self.log(message);
+    }
+
     fn queue_filter_batches(&mut self) {
-        while self.batches.len() < FILTER_BATCH_WINDOW
+        // Keep work queued while completed batches wait for an earlier wallet checkpoint.
+        // The worker pool still limits the number of simultaneous requests.
+        let window = self.peer_limit * FILTER_BATCHES_PER_PEER;
+        while self.batches.len() < window
             && self.next_batch_height <= self.chain_state.best_block_height
         {
             let start_height = self.next_batch_height;
@@ -295,7 +358,7 @@ impl PeerManager {
         };
 
         if matched {
-            batch.matches.push_back(hash);
+            batch.matches.push_back((height, hash));
         }
         batch.next_filter_height += 1;
         *activity = Instant::now();
@@ -317,17 +380,23 @@ impl PeerManager {
             }
             // Only download matched blocks for the oldest batch, one at a time.
             // Applying them in height order also keeps the block buffer bounded.
-            if let Some(hash) = batch.matches.pop_front() {
+            if let Some((height, hash)) = batch.matches.pop_front() {
                 batch.block_pending = true;
-                self.job_queue.push_front(NetworkJob::FetchBlock { hash });
+                self.job_queue.push_front(NetworkJob::FetchBlock { height, hash });
                 break;
             }
 
             let height = entry.remove().end_height;
+            self.tui_state.scanned_through = Some(height);
+            if self.tui_state.balance_sats.is_none() {
+                self.update_wallet_view();
+            }
             let hash = self.chain_state.block_hashes[height as usize - 1];
             if let Some(store) = &mut self.scan_store {
                 if let Err(error) = store.save(height, hash, &self.wallet) {
-                    self.log(format!("Cannot save wallet scan at block {}: {}", height, error));
+                    self.persistence_failed(format!("Sauvegarde impossible au bloc {height} ({error})"));
+                } else {
+                    self.tui_state.persistence_issue = false;
                 }
             }
         }
@@ -340,7 +409,7 @@ impl PeerManager {
             && !self.idle_peers.contains(&peer_id)
         {
             self.idle_peers.push(peer_id);
-            self.update_peer_status(peer_id, "Standby 🎧".to_string());
+            self.update_peer_status(peer_id, "Disponible".to_string());
         }
     }
 
@@ -392,11 +461,11 @@ impl PeerManager {
                     if tx.send(WorkerCommand::ExecuteJob(job.clone())).is_ok() {
                         self.in_flight.insert(peer_id, (job.clone(), Instant::now()));
                         let status = match job {
-                            NetworkJob::FetchHeaders { .. } => "Syncing 👑".to_string(),
-                            NetworkJob::FetchBlock { .. } => "Fetching Block 📦".to_string(),
-                            NetworkJob::BroadcastTx { .. } => "Broadcasting Tx 📤".to_string(),
-                            NetworkJob::FetchCFHeaders { .. } => "Syncing Filters 🗃️".to_string(),
-                            NetworkJob::FetchCFilters { .. } => "Checking Filter 🔎".to_string(),
+                            NetworkJob::FetchHeaders { .. } => "En-têtes".to_string(),
+                            NetworkJob::FetchBlock { .. } => "Vérification d’un bloc".to_string(),
+                            NetworkJob::BroadcastTx { .. } => "Diffusion d’une transaction".to_string(),
+                            NetworkJob::FetchCFHeaders { .. } => "En-têtes des filtres".to_string(),
+                            NetworkJob::FetchCFilters { .. } => "Analyse des filtres".to_string(),
                         };
                         self.update_peer_status(peer_id, status);
                         assigned = true;
@@ -448,9 +517,9 @@ impl PeerManager {
 mod tests {
     use super::*;
 
-    fn scan_manager(scan_from_height: u32, tracked_scripts: Vec<Vec<u8>>) -> PeerManager {
+    fn scan_manager(best_height: u32, scan_from_height: u32, tracked_scripts: Vec<Vec<u8>>, peers: usize) -> PeerManager {
         let mut chain = ChainState::new();
-        chain.best_block_height = 1002;
+        chain.best_block_height = best_height;
         chain.block_hashes = (1..=chain.best_block_height)
             .map(|height| {
                 let mut hash = [0; 32];
@@ -460,20 +529,65 @@ mod tests {
             .collect();
         let (_, peer_rx) = tokio::sync::mpsc::unbounded_channel();
         let (tui_tx, _) = watch::channel(TuiState::default());
-        PeerManager::new(chain, Network::Mainnet, peer_rx, tui_tx, tracked_scripts, scan_from_height)
+        PeerManager::new(chain, Network::Mainnet, peer_rx, tui_tx, tracked_scripts, scan_from_height, peers)
     }
 
     #[test]
     fn scan_skips_empty_scripts_and_heights_past_the_tip() {
-        for mut manager in [scan_manager(1, vec![]), scan_manager(1003, vec![vec![0x51]])] {
+        for mut manager in [scan_manager(1002, 1, vec![], 3), scan_manager(1002, 1003, vec![vec![0x51]], 3)] {
             manager.start_filter_scan(Path::new(":memory:"));
             assert!(manager.job_queue.is_empty());
         }
     }
 
     #[test]
+    fn idle_peer_can_scan_ahead_within_the_window() {
+        let mut manager = scan_manager(7000, 1, vec![vec![0x51]], 2);
+        manager.start_filter_scan(Path::new(":memory:"));
+        assert_eq!(manager.batches.len(), 6);
+
+        let mut workers = Vec::new();
+        for peer_id in 0..2 {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            manager.register_worker(peer_id, tx);
+            manager.peer_services.insert(peer_id, primitives::network::NODE_COMPACT_FILTERS);
+            manager.mark_idle(peer_id);
+            workers.push(rx);
+        }
+        manager.assign_jobs();
+        assert!(matches!(workers[0].try_recv(), Ok(WorkerCommand::ExecuteJob(
+            NetworkJob::FetchCFilters { start_height: 1, .. }
+        ))));
+
+        let hashes = manager.chain_state.block_hashes.clone();
+        for start_height in (1001..=5001).step_by(1000) {
+            assert!(matches!(workers[1].try_recv(), Ok(WorkerCommand::ExecuteJob(
+                NetworkJob::FetchCFilters { start_height: start, .. }
+            )) if start == start_height));
+            let offset = start_height as usize - 1;
+            for hash in &hashes[offset..offset + 1000] {
+                manager.receive_filter(1, *hash, &[0]);
+            }
+            manager.assign_jobs();
+        }
+
+        assert_eq!(manager.tui_state.scanned_through, None);
+        assert_eq!(manager.batches.len(), 6);
+        assert!(workers[1].try_recv().is_err());
+
+        for hash in &hashes[..1000] {
+            manager.receive_filter(0, *hash, &[0]);
+        }
+        manager.assign_jobs();
+        assert_eq!(manager.tui_state.scanned_through, Some(6000));
+        assert!(matches!(workers[1].try_recv(), Ok(WorkerCommand::ExecuteJob(
+            NetworkJob::FetchCFilters { start_height: 6001, .. }
+        ))));
+    }
+
+    #[test]
     fn scan_checkpoints_only_consecutive_complete_batches() {
-        let mut manager = scan_manager(2, vec![vec![0x51]]);
+        let mut manager = scan_manager(1002, 2, vec![vec![0x51]], 3);
         manager.start_filter_scan(Path::new(":memory:"));
         let hashes = manager.chain_state.block_hashes.clone();
         for (peer, first_height, last_height) in [(0, 2, 1001), (1, 1002, 1002)] {
