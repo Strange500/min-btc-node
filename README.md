@@ -1,111 +1,84 @@
-# Bitcoin Terminal Wallet (SPV Mini-Node)
+# min-btc-node
 
-An interactive, high-performance Bitcoin Terminal Wallet and SPV (Simplified Payment Verification) client written from scratch in Rust.
+A Rust terminal wallet that follows public Bitcoin addresses over the Bitcoin
+peer-to-peer network. See your **confirmed balance**, **latest incoming payment**
+and **transaction history** as the node scans compact block filters.
 
-This project is evolving from a standalone P2P network crawler into a fully-fledged Terminal Wallet. It connects directly to the Bitcoin P2P network, synchronizes block headers, and provides a real-time TUI (Terminal User Interface) dashboard without relying on heavy third-party node software (like Bitcoin Core) or centralized APIs (like mempool.space).
+![The Bitcoin terminal wallet on regtest, showing the confirmed balance, the latest payment, scan progress and transaction history](docs/images/wallet-regtest.png)
 
-## Architecture & Design Principles
+*The running wallet connected to Bitcoin Core on a local regtest chain. The
+mainnet example below uses separate, publicly verifiable transactions.*
 
-* **Actor Model Concurrency**: Powered by `tokio` and `mpsc` channels, the node uses a `PeerManager` coordinator that schedules tasks across a concurrent pool of stateless peer workers. It is highly resilient to peer timeouts and disconnects.
-* **State-Machine Driven**: Complete decoupling of business logic from I/O. The protocol parser yields actionable primitives (`NetworkJob`, `JobResult`) handled by the asynchronous networking layer.
-* **Lock-Free State Management**: Avoids global Mutex contention. State is pushed asynchronously via `tokio::sync::watch` to power the Ratatui-based UI smoothly.
-* **Zero Over-Engineering**: Adheres to strict performance boundaries. Avoids heavy serialization frameworks in favor of manual byte-boundary parsing for standard and SegWit data structures.
+## Run the wallet
 
-## Project Structure
-
-This repository is organized as a Cargo workspace containing the core node component:
-
-### Terminal Wallet Node (`node`)
-The autonomous SPV network client responsible for handling the P2P layer and UI state.
-* **Network Handshake**: Fully implements the Bitcoin protocol handshake (`version`, `verack`) and heartbeat keep-alives (`ping`, `pong`).
-* **Header Synchronization**: Automatically negotiates and downloads block headers via `getheaders`.
-* **PoW Validation**: Cryptographically validates the double SHA-256 Proof-of-Work constraints for all ingested headers.
-* **Binary Persistence**: Persists headers to a compact, raw binary `.dat` file (80 bytes per block) to minimize disk overhead and syscalls.
-* **Live TUI**: A terminal interface visualizing sync progress, live transactions, and connected peers.
-
-## Roadmap: Transition to a Terminal Wallet
-
-To achieve a full Terminal Wallet experience, the following next steps are planned:
-
-1. **Implement Compact Block Filters (BIP 157 / BIP 158)**
-   - Introduce Golomb-Rice coding to download and parse compact filters for each block.
-   - Match local wallet addresses against the filters to anonymously check if a block contains relevant transactions before downloading it.
-
-2. **Wallet State & Key Management**
-   - Introduce a local wallet database (e.g., using `sled` or JSON) to securely store encrypted xprv/xpub keys and generated addresses.
-   - Implement BIP32 (HD Wallets) and BIP39 (Mnemonic seeds) to allow users to restore existing wallets.
-
-3. **Transaction Tracking & UTXO Management**
-   - When a block filter hits, download the full block using `GetData`.
-   - Extract the relevant transactions and update the wallet's UTXO (Unspent Transaction Output) balance locally.
-
-4. **TUI Wallet Dashboard**
-   - Expand the Ratatui interface to show Total Balance, Transaction History, and a "Send Bitcoin" dialog.
-   - Add the ability to construct, sign, and broadcast raw transactions directly to the connected P2P peers.
-
-## Non-Goals
-
-To maintain its status as an SPV light client, this node intentionally **does not**:
-* Download or store the entire Bitcoin blockchain (full blocks).
-* Maintain a global UTXO set for all users on the network.
-* Participate in Proof-of-Work mining.
-
-## Getting Started
-
-### Prerequisites
-
-This project utilizes [Nix Flakes](https://nixos.wiki/wiki/Flakes) to guarantee a reproducible build environment.
-
-### Running the Node
-
-To build and run the client immediately:
-```bash
-nix run
-```
-
-To enter the development shell for standard `cargo` operations:
-```bash
-nix develop
-cargo test
-cargo run --release
-```
-
-By default, tracking an address scans filters from block 1. If you know the
-address or wallet has no activity before a given block, pass its height to
-start the filter scan there. Block headers still sync as usual.
+From a checkout, use Nix or a Rust toolchain compatible with the Cargo workspace.
 
 ```bash
-cargo run --release -- --address YOUR_BITCOIN_ADDRESS --scan-from-height 900000
+nix run . -- --address YOUR_BITCOIN_ADDRESS
 ```
 
-The node saves the confirmed wallet state and the last fully processed filter
-batch to `wallet_scan.sqlite3` in the working directory. Restart from the same
-directory with the same network, addresses and starting height to resume from
-the next block. Address order and duplicates do not affect resumption.
-Changing the tracked scripts or starting height starts a separate scan.
+With Cargo, optionally from `nix develop`:
 
-Up to 16 checkpoints per scan are retained. The node only restores a checkpoint
-whose block hash matches the local headers at that height. With no matching
-checkpoint, it starts again at the configured height.
+```bash
+cargo run --release -- --address YOUR_BITCOIN_ADDRESS
+```
 
-The wallet dashboard shows the confirmed balance, the latest net incoming
-payment and the recent confirmed activity. Use the arrow keys to select a
-transaction, Enter to view its details, N for network diagnostics and Q to
-quit. The node checks for new block headers every 30 seconds when its current
-wallet scan is complete.
+| Key | Action |
+| --- | --- |
+| ↑ / ↓ | Browse confirmed activity |
+| Enter | Show the transaction amount, block and transaction ID |
+| N | Show peers, filter support and recent network events |
+| Esc / Q | Return to the history / quit |
 
-Use `--peers 6` to allow up to six peer connections and six filter batches in
-parallel. The default is three and the supported range is 1–16. Actual filter
-concurrency depends on how many connected peers support compact filters.
-The scan keeps up to three batches per configured peer in its window so idle
-peers can keep downloading while earlier batches finish. Wallet updates and
-checkpoints still follow block height order.
+## Follow real payments on mainnet
 
-Existing SQLite checkpoints retain their balance and transaction identifiers.
-The displayed amounts and dates are available for payments processed by this
-version of the wallet.
+Follow this public address to see how a receipt and a spend with change affect
+the wallet. The starting height includes the first confirmed activity for this
+address.
 
-docs used: 
-https://learnmeabitcoin.com  
-https://en.bitcoin.it  
-https://bips.dev/
+```bash
+cargo run --release -- --network mainnet \
+  --address bc1q4926xyyuvssxggh6smzvkgcu6qc0jgc4j0nr54 \
+  --scan-from-height 974856 --peers 6
+```
+
+| Block | Confirmed activity for this address | Net change | Transaction |
+| ---: | --- | ---: | --- |
+| 974856 | Received 2,038,920 sats at output 26 | **+2,038,920 sats** | [86a56d1a…](https://mempool.space/tx/86a56d1a1d1c4562d18f45ff32acc669a68466263d528bc986012ad5626901ff) |
+| 980284 | Spent that output and received 1,538,779 sats back at output 1 | **−500,141 sats** | [47da4c8b…](https://mempool.space/tx/47da4c8bd838c5d6e6f936af1c6258c98b5b5c4c8767f61992984dbe234d67b2) |
+| 980285 | Received 499,376 sats at output 0 | **+499,376 sats** | [64fe288e…](https://mempool.space/tx/64fe288ed3124ff9c060b2a62428649450546b207363fff263e01a3ee0ee4c25) |
+
+At block **980285**, these transactions leave **0.02038155 BTC** confirmed. The
+wallet follows the chain tip and can show later activity. The explorer links
+are references for checking the figures. The wallet gets its data from Bitcoin
+peers. [View address history](https://mempool.space/address/bc1q4926xyyuvssxggh6smzvkgcu6qc0jgc4j0nr54)
+
+## How a scan works
+
+```mermaid
+flowchart LR
+    A["Sync block headers"] --> B["Download compact filters"]
+    B --> C["Match tracked scripts locally"]
+    C --> D["Fetch candidate blocks"]
+    D --> E["Apply wallet changes in block order"]
+    E --> F["Save a SQLite checkpoint"]
+```
+
+- **Starting height.** The filter scan starts at block 1 by default.
+  `--scan-from-height` sets an inclusive starting block when you know the
+  earliest relevant activity. Header sync still runs on a fresh setup.
+- **Peers.** `--peers` accepts 1–16 and defaults to 3. Connected peers that
+  serve compact filters can download batches in parallel. The scan can keep up
+  to three batches per configured peer in its window.
+- **Resume.** The node stores block headers in `headers.dat` and keeps up to
+  16 recent wallet checkpoints per scan in `wallet_scan.sqlite3`. Reuse the
+  working directory, network, tracked addresses and starting height to resume.
+  Use separate working directories for mainnet, signet and regtest.
+- **Watch-only.** Use public addresses to monitor confirmed activity. The
+  current wallet supports watching funds. Key management and sending are
+  future work.
+
+The Cargo workspace contains [`node`](node) for networking, scanning, persistence
+and the Ratatui interface, and [`primitives`](primitives) for Bitcoin protocol
+messages and filter decoding. See [BIP 157](https://bips.dev/157/) and
+[BIP 158](https://bips.dev/158/) for compact block filters.
