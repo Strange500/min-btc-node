@@ -13,6 +13,7 @@
 //! ```
 
 mod chain;
+mod language;
 mod network;
 mod tui;
 mod wallet;
@@ -27,8 +28,9 @@ use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
 
-use crate::network::manager::PeerManager;
+use crate::language::Language;
 use crate::network::jobs::PeerMessage;
+use crate::network::manager::PeerManager;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliNetwork {
@@ -49,9 +51,9 @@ impl Into<Network> for CliNetwork {
 
 /// Command-line arguments for the Bitcoin mini-node.
 #[derive(Parser, Debug)]
-#[command(author, version, about = "Mini-nœud SPV Bitcoin interactif", long_about = None)]
+#[command(author, version, about = "Interactive Bitcoin SPV wallet", long_about = None)]
 struct Args {
-    /// The Bitcoin network to join (mainnet, signet, testnet, regtest).
+    /// The Bitcoin network to join (mainnet, signet, regtest).
     #[arg(short, long, default_value = "mainnet")]
     network: CliNetwork,
 
@@ -66,11 +68,16 @@ struct Args {
     /// Maximum peer connections and concurrent compact-filter batches.
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=16))]
     peers: u8,
+
+    /// Wallet interface language.
+    #[arg(long, value_enum, default_value_t)]
+    lang: Language,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    let lang = args.lang;
     let network: Network = args.network.into();
     let pool_size = usize::from(args.peers);
 
@@ -78,14 +85,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut chain_state = chain::ChainState::new();
     let header_result = chain_state.load_headers();
     let initial_msg = match header_result {
-        Ok(count) if count > 0 => format!("💾 {} en-têtes chargés. Reprise au bloc {}", count, chain_state.best_block_height),
-        Ok(_) => "💾 Aucun en-tête trouvé, on part de zéro !".to_string(),
-        Err(e) => format!("❌ Erreur chargement des en-têtes : {}", e),
+        Ok(count) if count > 0 => {
+            let height = chain_state.best_block_height;
+            match lang {
+                Language::En => format!("Loaded {count} headers. Resuming at block {height}"),
+                Language::Fr => format!("{count} en-tête(s) chargé(s). Reprise au bloc {height}"),
+            }
+        }
+        Ok(_) => lang
+            .text(
+                "Starting with no saved headers",
+                "Démarrage sans en-tête sauvegardé",
+            )
+            .to_string(),
+        Err(e) => format!(
+            "{} ({e})",
+            lang.text(
+                "Could not load headers",
+                "Impossible de charger les en-têtes"
+            )
+        ),
     };
 
     // Setup channels
     let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let (tui_tx, tui_rx) = watch::channel(tui::TuiState::default());
+    let (tui_tx, tui_rx) = watch::channel(tui::TuiState {
+        language: lang,
+        ..tui::TuiState::default()
+    });
 
     use bitcoin::bip32::{Xpub, DerivationPath};
     use bitcoin::secp256k1::Secp256k1;
@@ -120,7 +147,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Try to parse as Xpub/Ypub/Zpub
         if let Ok(xpub) = Xpub::from_str(&xpub_str) {
-            let _ = event_tx.send(PeerMessage::LogInfo(format!("Tracking Xpub: {} (deriving first 20 addresses)", addr_str)));
+            let _ = event_tx.send(PeerMessage::LogInfo(match lang {
+                Language::En => format!("Tracking {addr_str} (first 20 addresses per branch)"),
+                Language::Fr => format!("Suivi de {addr_str} (20 premières adresses par branche)"),
+            }));
             // Derive the first 20 receive addresses: m/0/i
             for i in 0..20 {
                 let path = DerivationPath::from_str(&format!("m/0/{}", i)).unwrap();
@@ -147,17 +177,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         else if let Ok(address) = Address::from_str(&addr_str) {
             if let Ok(checked) = address.require_network(btc_network) {
                 tracked_scripts.push(checked.script_pubkey().to_bytes());
-                let _ = event_tx.send(PeerMessage::LogInfo(format!("Tracking address {}", addr_str)));
+                let _ = event_tx.send(PeerMessage::LogInfo(format!(
+                    "{} {addr_str}",
+                    lang.text("Tracking address", "Suivi de l’adresse")
+                )));
             } else {
-                let _ = event_tx.send(PeerMessage::LogError(format!("Address network mismatch: {}", addr_str)));
+                let _ = event_tx.send(PeerMessage::LogError(format!(
+                    "{} {addr_str}",
+                    lang.text(
+                        "Address network mismatch",
+                        "Adresse incompatible avec ce réseau"
+                    )
+                )));
             }
         } 
         // Fallback to our custom parser (if any)
         else if let Some(script) = primitives::address::address_to_script(&addr_str) {
             tracked_scripts.push(script);
-            let _ = event_tx.send(PeerMessage::LogInfo(format!("Tracking legacy address {}", addr_str)));
+            let _ = event_tx.send(PeerMessage::LogInfo(format!(
+                "{} {addr_str}",
+                lang.text("Tracking legacy address", "Suivi de l’adresse legacy")
+            )));
         } else {
-            let _ = event_tx.send(PeerMessage::LogError(format!("Invalid or unsupported address: {}", addr_str)));
+            let _ = event_tx.send(PeerMessage::LogError(format!(
+                "{} {addr_str}",
+                lang.text(
+                    "Invalid or unsupported address",
+                    "Adresse invalide ou non prise en charge"
+                )
+            )));
         }
     }
 
@@ -172,6 +220,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracked_scripts,
         args.scan_from_height,
         pool_size,
+        lang,
     );
     let manager_tx = event_tx.clone();
     
@@ -181,15 +230,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tokio::spawn(async move {
         let network_clone = network.clone();
-        let _ = manager_tx.send(PeerMessage::LogInfo(format!("Démarrage sur {:?} avec un pool de {} pairs...", network_clone, pool_size)));
+        let _ = manager_tx.send(PeerMessage::LogInfo(match lang {
+            Language::En => format!("Starting on {network_clone:?} with up to {pool_size} peers"),
+            Language::Fr => {
+                format!("Démarrage sur {network_clone:?} avec jusqu’à {pool_size} pairs")
+            }
+        }));
 
         // Blocking DNS lookup
         let dns_tx = manager_tx.clone();
-        let peer_pool = tokio::task::spawn_blocking(move || network::discover_peers(network_clone, &dns_tx)).await.unwrap();
+        let peer_pool = tokio::task::spawn_blocking(move || {
+            network::discover_peers(network_clone, &dns_tx, lang)
+        })
+        .await
+        .unwrap();
         if peer_pool.is_empty() {
-            let _ = manager_tx.send(PeerMessage::DiscoveryFailed("Aucun pair trouvé via DNS.".to_string()));
+            let _ = manager_tx.send(PeerMessage::DiscoveryFailed(
+                lang.text(
+                    "DNS discovery found no peers.",
+                    "Aucun pair trouvé via DNS.",
+                )
+                .to_string(),
+            ));
         } else {
-            let _ = manager_tx.send(PeerMessage::LogInfo(format!("📍 {} adresses récupérées.", peer_pool.len())));
+            let _ = manager_tx.send(PeerMessage::LogInfo(match lang {
+                Language::En => format!("Found {} peer address(es)", peer_pool.len()),
+                Language::Fr => format!("{} adresse(s) de pairs trouvée(s)", peer_pool.len()),
+            }));
         }
 
         let peer_pool = Arc::new(peer_pool);
@@ -216,8 +283,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     peer_idx,
                                     target_peer,
                                     manager_tx_inner.clone(),
-                                ).await {
-                                    let _ = manager_tx_inner.send(PeerMessage::LogError(format!("❌ Erreur {} : {}", target_peer, e)));
+                                )
+                                .await
+                                {
+                                    let _ = manager_tx_inner.send(PeerMessage::LogError(format!(
+                                        "{} {target_peer} ({e})",
+                                        lang.text(
+                                            "Connection error for",
+                                            "Erreur de connexion avec"
+                                        )
+                                    )));
                                 }
                             }
                             Ok(Err(_)) => { /* ignore silent failure */ }

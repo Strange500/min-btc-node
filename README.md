@@ -23,6 +23,14 @@ With Cargo, optionally from `nix develop`:
 cargo run --release -- --address YOUR_BITCOIN_ADDRESS
 ```
 
+The wallet opens in English by default. To use French, pass `--lang fr`.
+Use `--lang en` to select English explicitly. Both languages use the same
+wallet checkpoint.
+
+```bash
+cargo run --release -- --address YOUR_BITCOIN_ADDRESS --lang fr
+```
+
 | Key | Action |
 | --- | --- |
 | ↑ / ↓ | Browse confirmed activity |

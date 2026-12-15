@@ -11,6 +11,7 @@ use ratatui::{
 use time::OffsetDateTime;
 use tokio::sync::watch;
 
+use crate::language::Language;
 use crate::wallet::{ConfirmedActivity, WalletActivity};
 
 const BACKGROUND: Color = Color::Rgb(14, 19, 27);
@@ -25,6 +26,7 @@ const BLUE: Color = Color::Rgb(134, 196, 255);
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct TuiState {
+    pub language: Language,
     pub network: &'static str,
     pub best_height: u32,
     pub target_height: u32,
@@ -60,35 +62,69 @@ impl TuiState {
     }
 
     fn status(&self) -> (&'static str, Color) {
+        let lang = self.language;
         if self.connected_peers.is_empty() {
             return if self.network_error.is_some() {
-                ("Connexion indisponible", GOLD)
+                (
+                    lang.text("Connection unavailable", "Connexion indisponible"),
+                    GOLD,
+                )
             } else if self.headers_ready || self.best_height > 0 {
-                ("En attente de connexion", GOLD)
+                (
+                    lang.text("Waiting for a connection", "En attente de connexion"),
+                    GOLD,
+                )
             } else {
-                ("Connexion au réseau", BLUE)
+                (
+                    lang.text("Connecting to the network", "Connexion au réseau"),
+                    BLUE,
+                )
             };
         }
         if !self.headers_ready {
-            return ("Synchronisation des en-têtes", BLUE);
+            return (
+                lang.text("Syncing block headers", "Synchronisation des en-têtes"),
+                BLUE,
+            );
         }
         if !self.tracking {
-            return ("Aucune adresse suivie", MUTED);
+            return (
+                lang.text("No addresses tracked", "Aucune adresse suivie"),
+                MUTED,
+            );
         }
         if self.verifying_blocks {
-            return ("Vérification des paiements", BLUE);
+            return (
+                lang.text("Verifying payments", "Vérification des paiements"),
+                BLUE,
+            );
         }
         if !self.wallet_is_current() {
             return if self.filter_peers == 0 {
-                ("En attente d’un pair compatible", GOLD)
+                (
+                    lang.text(
+                        "Waiting for a compatible peer",
+                        "En attente d’un pair compatible",
+                    ),
+                    GOLD,
+                )
             } else {
-                ("Analyse des filtres", BLUE)
+                (
+                    lang.text("Scanning compact filters", "Analyse des filtres"),
+                    BLUE,
+                )
             };
         }
         if self.filters_total() == 0 {
-            return ("En attente du bloc de départ", MUTED);
+            return (
+                lang.text(
+                    "Waiting for the starting block",
+                    "En attente du bloc de départ",
+                ),
+                MUTED,
+            );
         }
-        ("Portefeuille à jour", GREEN)
+        (lang.text("Wallet up to date", "Portefeuille à jour"), GREEN)
     }
 }
 
@@ -150,6 +186,7 @@ impl Dashboard {
     }
 
     fn render(&mut self, frame: &mut Frame, state: &TuiState) {
+        let lang = state.language;
         let area = frame.area();
         frame.render_widget(
             Block::default().style(Style::new().bg(BACKGROUND).fg(TEXT)),
@@ -178,7 +215,7 @@ impl Dashboard {
         let network = format!("  ·  {}", state.network);
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                bold("Portefeuille Bitcoin", GOLD),
+                bold(lang.text("Bitcoin Wallet", "Portefeuille Bitcoin"), GOLD),
                 styled(network, MUTED),
             ])),
             header,
@@ -188,7 +225,7 @@ impl Dashboard {
         match &self.view {
             View::History => self.render_history(frame, history, state),
             View::Transaction(activity) => {
-                let (title, lines) = transaction_details(activity);
+                let (title, lines) = transaction_details(activity, lang);
                 self.panel_scroll_limit =
                     render_details(frame, history, title, lines, self.panel_scroll);
             }
@@ -196,7 +233,7 @@ impl Dashboard {
                 self.panel_scroll_limit = render_details(
                     frame,
                     history,
-                    " Réseau et diagnostic ",
+                    lang.text(" Network diagnostics ", " Réseau et diagnostic "),
                     network_details(state),
                     self.panel_scroll,
                 );
@@ -204,14 +241,26 @@ impl Dashboard {
         }
         let shortcuts = if self.view != View::History {
             if wide {
-                "Échap Retour   ↑↓ Parcourir   N Réseau   Q Quitter"
+                lang.text(
+                    "Esc Back   ↑↓ Browse   N Network   Q Quit",
+                    "Échap Retour   ↑↓ Parcourir   N Réseau   Q Quitter",
+                )
             } else {
-                "Échap Retour   ↑↓   N Réseau   Q Quitter"
+                lang.text(
+                    "Esc Back   ↑↓   N Network   Q Quit",
+                    "Échap Retour   ↑↓   N Réseau   Q Quitter",
+                )
             }
         } else if wide {
-            "↑↓ Parcourir   Entrée Détails   N Réseau   Q Quitter"
+            lang.text(
+                "↑↓ Browse   Enter Details   N Network   Q Quit",
+                "↑↓ Parcourir   Entrée Détails   N Réseau   Q Quitter",
+            )
         } else {
-            "↑↓   Entrée Détails   N Réseau   Q Quitter"
+            lang.text(
+                "↑↓   Enter Details   N Network   Q Quit",
+                "↑↓   Entrée Détails   N Réseau   Q Quitter",
+            )
         };
         frame.render_widget(
             Paragraph::new(shortcuts).style(Style::new().fg(MUTED)),
@@ -220,21 +269,32 @@ impl Dashboard {
     }
 
     fn render_history(&self, frame: &mut Frame, area: Rect, state: &TuiState) {
+        let lang = state.language;
         let title = if state.wallet_tx_count > state.activity.len() as u64 {
-            format!(
-                " Historique · {} dernières opérations ",
-                state.activity.len()
-            )
+            let count = state.activity.len();
+            match lang {
+                Language::En => format!(" History · last {count} transactions "),
+                Language::Fr => format!(" Historique · {count} dernières opérations "),
+            }
         } else {
-            " Historique ".to_string()
+            lang.text(" History ", " Historique ").to_string()
         };
         if state.activity.is_empty() {
             let message = if !state.tracking {
-                "Ajoutez une adresse avec --address pour suivre vos paiements."
+                lang.text(
+                    "Add an address with --address to track payments.",
+                    "Ajoutez une adresse avec --address pour suivre vos paiements.",
+                )
             } else if !state.wallet_is_current() {
-                "Les paiements confirmés apparaîtront pendant l’analyse."
+                lang.text(
+                    "Confirmed payments will appear during the scan.",
+                    "Les paiements confirmés apparaîtront pendant l’analyse.",
+                )
             } else {
-                "Aucun paiement confirmé sur la période analysée."
+                lang.text(
+                    "No confirmed payments in the scanned range.",
+                    "Aucun paiement confirmé sur la période analysée.",
+                )
             };
             frame.render_widget(
                 Paragraph::new(message)
@@ -256,26 +316,31 @@ impl Dashboard {
         } else {
             vec![Constraint::Fill(1), Constraint::Length(16)]
         };
-        let mut headings = vec![Cell::from("Opération")];
+        let mut headings = vec![Cell::from(lang.text("Activity", "Opération"))];
         if show_date {
             headings.push(Cell::from("Date (UTC)"));
         }
-        headings.push(right_cell("Montant (BTC)", MUTED));
+        headings.push(right_cell(
+            lang.text("Amount (BTC)", "Montant (BTC)"),
+            MUTED,
+        ));
         let rows = state.activity.iter().rev().map(|activity| match activity {
             WalletActivity::Confirmed(entry) => {
                 let net = entry.net_sats();
-                let mut cells = vec![Cell::from(activity_label(net))];
+                let mut cells = vec![Cell::from(activity_label(net, lang))];
                 if show_date {
-                    cells.push(Cell::from(date(entry.timestamp)));
+                    cells.push(Cell::from(date(entry.timestamp, lang)));
                 }
                 cells.push(right_cell(
-                    signed_btc(net),
+                    signed_btc(net, lang),
                     if net > 0 { GREEN } else { TEXT },
                 ));
                 Row::new(cells)
             }
             WalletActivity::Legacy(_) => {
-                let mut cells = vec![Cell::from("Transaction enregistrée")];
+                let mut cells = vec![Cell::from(
+                    lang.text("Recorded transaction", "Transaction enregistrée"),
+                )];
                 if show_date {
                     cells.push(Cell::from("—"));
                 }
@@ -295,19 +360,23 @@ impl Dashboard {
 }
 
 fn render_summary(frame: &mut Frame, area: Rect, state: &TuiState, wide: bool, short: bool) {
+    let lang = state.language;
     let balance = state.balance_sats.map_or_else(
         || "—".to_string(),
-        |sats| format!("{} BTC", btc(sats.into())),
+        |sats| format!("{} BTC", btc(sats.into(), lang)),
     );
     let balance_note = match (
         state.tracking,
         state.balance_sats,
         state.wallet_is_current(),
     ) {
-        (false, _, _) => "Aucune adresse suivie",
-        (true, None, _) => "En attente de vérification",
-        (true, Some(_), false) => "Solde provisoire · analyse en cours",
-        _ => "Fonds confirmés",
+        (false, _, _) => lang.text("No addresses tracked", "Aucune adresse suivie"),
+        (true, None, _) => lang.text("Waiting for verification", "En attente de vérification"),
+        (true, Some(_), false) => lang.text(
+            "Partial balance · scan in progress",
+            "Solde provisoire · analyse en cours",
+        ),
+        _ => lang.text("Confirmed funds", "Fonds confirmés"),
     };
     let balance_lines = vec![
         Line::from(bold(balance, TEXT)),
@@ -315,9 +384,17 @@ fn render_summary(frame: &mut Frame, area: Rect, state: &TuiState, wide: bool, s
     ];
     let payment_lines = if let Some(entry) = &state.last_received {
         vec![
-            Line::from(bold(format!("{} BTC", signed_btc(entry.net_sats())), GREEN)),
+            Line::from(bold(
+                format!("{} BTC", signed_btc(entry.net_sats(), lang)),
+                GREEN,
+            )),
             Line::from(styled(
-                format!("{}  ·  Bloc {}", date(entry.timestamp), entry.height),
+                format!(
+                    "{}  ·  {} {}",
+                    date(entry.timestamp, lang),
+                    lang.text("Block", "Bloc"),
+                    entry.height
+                ),
                 MUTED,
             )),
         ]
@@ -330,9 +407,15 @@ fn render_summary(frame: &mut Frame, area: Rect, state: &TuiState, wide: bool, s
                     .iter()
                     .any(|entry| matches!(entry, WalletActivity::Legacy(_)))
                 {
-                    "Montant historique indisponible"
+                    lang.text(
+                        "Historical amount unavailable",
+                        "Montant historique indisponible",
+                    )
                 } else {
-                    "Aucun paiement reçu identifié"
+                    lang.text(
+                        "No incoming payments found",
+                        "Aucun paiement reçu identifié",
+                    )
                 },
                 MUTED,
             )),
@@ -341,10 +424,16 @@ fn render_summary(frame: &mut Frame, area: Rect, state: &TuiState, wide: bool, s
 
     if short && !wide {
         let lines = [
-            Line::from(styled("SOLDE CONFIRMÉ", MUTED)),
+            Line::from(styled(
+                lang.text("CONFIRMED BALANCE", "SOLDE CONFIRMÉ"),
+                MUTED,
+            )),
             balance_lines[0].clone(),
             balance_lines[1].clone(),
-            Line::from(styled("DERNIER PAIEMENT REÇU", MUTED)),
+            Line::from(styled(
+                lang.text("LATEST PAYMENT RECEIVED", "DERNIER PAIEMENT REÇU"),
+                MUTED,
+            )),
             payment_lines[0].clone(),
             payment_lines[1].clone(),
         ];
@@ -363,22 +452,33 @@ fn render_summary(frame: &mut Frame, area: Rect, state: &TuiState, wide: bool, s
         Layout::vertical([Constraint::Length(5), Constraint::Length(5)]).areas(area)
     };
     frame.render_widget(
-        Paragraph::new(balance_lines).block(panel(" Solde confirmé ")),
+        Paragraph::new(balance_lines)
+            .block(panel(lang.text(" Confirmed balance ", " Solde confirmé "))),
         balance_area,
     );
     frame.render_widget(
-        Paragraph::new(payment_lines).block(panel(" Dernier paiement reçu ")),
+        Paragraph::new(payment_lines).block(panel(
+            lang.text(" Latest payment received ", " Dernier paiement reçu "),
+        )),
         payment_area,
     );
 }
 
 fn render_status(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let lang = state.language;
     let (label, color) = state.status();
     let mut caption = vec![bold(format!("● {label}"), color)];
     if area.width >= 55 {
         let count = state.connected_peers.len();
         caption.push(styled(
-            format!("  ·  {count} pair{}", if count == 1 { "" } else { "s" }),
+            format!(
+                "  ·  {count} {}",
+                if count == 1 {
+                    lang.text("peer", "pair")
+                } else {
+                    lang.text("peers", "pairs")
+                }
+            ),
             MUTED,
         ));
     }
@@ -386,9 +486,17 @@ fn render_status(frame: &mut Frame, area: Rect, state: &TuiState) {
     frame.render_widget(Paragraph::new(Line::from(caption)), headline);
 
     let (done, total, name) = if !state.headers_ready {
-        (state.best_height, state.target_height, "En-têtes")
+        (
+            state.best_height,
+            state.target_height,
+            lang.text("Headers", "En-têtes"),
+        )
     } else {
-        (state.filters_checked, state.filters_total(), "Filtres")
+        (
+            state.filters_checked,
+            state.filters_total(),
+            lang.text("Filters", "Filtres"),
+        )
     };
     if total > 0 && (!state.wallet_is_current() || state.tracking) {
         let progress = format!("{name}  {done} / {total}");
@@ -403,7 +511,11 @@ fn render_status(frame: &mut Frame, area: Rect, state: &TuiState) {
     } else if state.best_height > 0 {
         frame.render_widget(
             Paragraph::new(format!(
-                "Dernier en-tête vérifié · bloc {}",
+                "{} {}",
+                lang.text(
+                    "Last verified header · block",
+                    "Dernier en-tête vérifié · bloc"
+                ),
                 state.best_height
             ))
             .style(Style::new().fg(MUTED)),
@@ -411,66 +523,91 @@ fn render_status(frame: &mut Frame, area: Rect, state: &TuiState) {
         );
     } else if state.network_error.is_some() {
         frame.render_widget(
-            Paragraph::new("N pour consulter le diagnostic").style(Style::new().fg(MUTED)),
+            Paragraph::new(lang.text(
+                "Press N for network diagnostics",
+                "N pour consulter le diagnostic",
+            ))
+            .style(Style::new().fg(MUTED)),
             meter,
         );
     }
 
     if state.persistence_issue {
         frame.render_widget(
-            Paragraph::new("Sauvegarde indisponible · N pour le diagnostic")
-                .style(Style::new().fg(GOLD)),
+            Paragraph::new(lang.text(
+                "Saving unavailable · press N for diagnostics",
+                "Sauvegarde indisponible · N pour le diagnostic",
+            ))
+            .style(Style::new().fg(GOLD)),
             save,
         );
     } else if let Some(height) = state.scanned_through {
         frame.render_widget(
-            Paragraph::new(format!("Analyse terminée jusqu’au bloc {height}"))
-                .style(Style::new().fg(MUTED)),
+            Paragraph::new(format!(
+                "{} {height}",
+                lang.text(
+                    "Scan complete through block",
+                    "Analyse terminée jusqu’au bloc"
+                )
+            ))
+            .style(Style::new().fg(MUTED)),
             save,
         );
     }
 }
 
-fn transaction_details(activity: &WalletActivity) -> (&'static str, Vec<Line<'_>>) {
+fn transaction_details(activity: &WalletActivity, lang: Language) -> (&'static str, Vec<Line<'_>>) {
     match activity {
         WalletActivity::Confirmed(entry) => {
             let net = entry.net_sats();
             (
-                activity_label(net),
+                activity_label(net, lang),
                 vec![
                     Line::from(bold(
-                        format!("{} BTC", signed_btc(net)),
+                        format!("{} BTC", signed_btc(net, lang)),
                         if net > 0 { GREEN } else { TEXT },
                     )),
                     Line::from(styled(
                         format!(
-                            "Confirmé · Bloc {} · {} UTC",
+                            "{} {} · {} UTC",
+                            lang.text("Confirmed · Block", "Confirmé · Bloc"),
                             entry.height,
-                            date(entry.timestamp)
+                            date(entry.timestamp, lang)
                         ),
                         MUTED,
                     )),
                     Line::from(format!(
-                        "Crédit au portefeuille : {} BTC",
-                        btc(entry.received_sats.into())
+                        "{} {} BTC",
+                        lang.text("Wallet credit", "Crédit au portefeuille"),
+                        btc(entry.received_sats.into(), lang)
                     )),
                     Line::from(format!(
-                        "Débit du portefeuille : {} BTC",
-                        btc(entry.spent_sats.into())
+                        "{} {} BTC",
+                        lang.text("Wallet debit", "Débit du portefeuille"),
+                        btc(entry.spent_sats.into(), lang)
                     )),
-                    Line::from(styled("Identifiant de transaction", MUTED)),
+                    Line::from(styled(
+                        lang.text("Transaction ID", "Identifiant de transaction"),
+                        MUTED,
+                    )),
                     Line::from(entry.txid.as_str()),
                 ],
             )
         }
         WalletActivity::Legacy(txid) => (
-            "Transaction enregistrée",
+            lang.text("Recorded transaction", "Transaction enregistrée"),
             vec![
                 Line::from(styled(
-                    "Ce point de reprise ne contient ni montant ni date.",
+                    lang.text(
+                        "This checkpoint has no amount or date for this transaction.",
+                        "Ce point de reprise ne contient ni montant ni date.",
+                    ),
                     MUTED,
                 )),
-                Line::from(styled("Identifiant de transaction", MUTED)),
+                Line::from(styled(
+                    lang.text("Transaction ID", "Identifiant de transaction"),
+                    MUTED,
+                )),
                 Line::from(txid.strip_prefix("TX MATCH: ").unwrap_or(txid)),
             ],
         ),
@@ -478,10 +615,13 @@ fn transaction_details(activity: &WalletActivity) -> (&'static str, Vec<Line<'_>
 }
 
 fn network_details(state: &TuiState) -> Vec<Line<'_>> {
+    let lang = state.language;
     let mut lines = vec![
         Line::from(format!(
-            "En-têtes vérifiés : {} · Hauteur annoncée : {}",
+            "{} {} · {} {}",
+            lang.text("Verified headers", "En-têtes vérifiés"),
             state.best_height,
+            lang.text("Advertised height", "Hauteur annoncée"),
             if state.target_height == 0 {
                 "—".to_string()
             } else {
@@ -489,9 +629,11 @@ fn network_details(state: &TuiState) -> Vec<Line<'_>> {
             }
         )),
         Line::from(format!(
-            "Pairs connectés : {} / {} · Compatibles avec les filtres : {}",
+            "{} {} / {} · {} {}",
+            lang.text("Connected peers", "Pairs connectés"),
             state.connected_peers.len(),
             state.peer_limit,
+            lang.text("Compact filter peers", "Pairs compatibles avec les filtres"),
             state.filter_peers
         )),
     ];
@@ -501,7 +643,10 @@ fn network_details(state: &TuiState) -> Vec<Line<'_>> {
     for (_, address, status) in &state.connected_peers {
         lines.push(Line::from(styled(format!("{address}  ·  {status}"), MUTED)));
     }
-    lines.push(Line::from(bold("Journal récent", TEXT)));
+    lines.push(Line::from(bold(
+        lang.text("Recent log", "Journal récent"),
+        TEXT,
+    )));
     lines.extend(
         state
             .logs
@@ -547,35 +692,44 @@ fn panel(title: impl Into<Line<'static>>) -> Block<'static> {
         .padding(Padding::horizontal(1))
 }
 
-fn activity_label(net: i128) -> &'static str {
+fn activity_label(net: i128, lang: Language) -> &'static str {
     match net.cmp(&0) {
-        std::cmp::Ordering::Greater => "Paiement reçu",
-        std::cmp::Ordering::Less => "Sortie nette",
-        std::cmp::Ordering::Equal => "Mouvement",
+        std::cmp::Ordering::Greater => lang.text("Payment received", "Paiement reçu"),
+        std::cmp::Ordering::Less => lang.text("Net outgoing", "Sortie nette"),
+        std::cmp::Ordering::Equal => lang.text("Movement", "Mouvement"),
     }
 }
 
-fn btc(sats: i128) -> String {
-    format!("{},{:08}", sats / 100_000_000, sats % 100_000_000)
+fn btc(sats: i128, lang: Language) -> String {
+    let separator = lang.text(".", ",");
+    format!("{}{separator}{:08}", sats / 100_000_000, sats % 100_000_000)
 }
 
-fn signed_btc(sats: i128) -> String {
+fn signed_btc(sats: i128, lang: Language) -> String {
     match sats.cmp(&0) {
-        std::cmp::Ordering::Greater => format!("+{}", btc(sats)),
-        std::cmp::Ordering::Less => format!("−{}", btc(-sats)),
-        std::cmp::Ordering::Equal => btc(0),
+        std::cmp::Ordering::Greater => format!("+{}", btc(sats, lang)),
+        std::cmp::Ordering::Less => format!("−{}", btc(-sats, lang)),
+        std::cmp::Ordering::Equal => btc(0, lang),
     }
 }
 
-fn date(timestamp: u32) -> String {
+fn date(timestamp: u32, lang: Language) -> String {
     let date = OffsetDateTime::from_unix_timestamp(i64::from(timestamp))
         .expect("block timestamp fits time's supported range");
-    format!(
-        "{:02}/{:02}/{}",
-        date.day(),
-        date.month() as u8,
-        date.year()
-    )
+    match lang {
+        Language::En => format!(
+            "{:04}-{:02}-{:02}",
+            date.year(),
+            date.month() as u8,
+            date.day()
+        ),
+        Language::Fr => format!(
+            "{:02}/{:02}/{:04}",
+            date.day(),
+            date.month() as u8,
+            date.year()
+        ),
+    }
 }
 
 fn right_cell(value: impl Into<String>, color: Color) -> Cell<'static> {

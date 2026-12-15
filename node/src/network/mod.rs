@@ -7,12 +7,25 @@ pub mod protocol;
 
 use std::collections::HashSet;
 use std::net::{SocketAddr, ToSocketAddrs};
-use tokio::sync::mpsc::UnboundedSender;
+
 use primitives::network::Network;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::language::Language;
 use crate::network::jobs::PeerMessage;
 
-pub fn discover_peers(network: Network, event_tx: &UnboundedSender<PeerMessage>) -> Vec<SocketAddr> {
-    let _ = event_tx.send(PeerMessage::LogInfo(format!("🔍 Recherche de nœuds via DNS Seeds pour {:?}...", network)));
+pub fn discover_peers(
+    network: Network,
+    event_tx: &UnboundedSender<PeerMessage>,
+    lang: Language,
+) -> Vec<SocketAddr> {
+    let _ = event_tx.send(PeerMessage::LogInfo(format!(
+        "{} {network:?}",
+        lang.text(
+            "Discovering peers via DNS for",
+            "Recherche de pairs via DNS pour"
+        )
+    )));
     let mut peers = Vec::new();
     let mut seen = HashSet::new();
     for seed in network.dns_seeds() {

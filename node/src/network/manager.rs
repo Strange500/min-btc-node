@@ -10,6 +10,7 @@ use primitives::gcs::GCSFilter;
 use primitives::network::Network;
 
 use crate::chain::ChainState;
+use crate::language::Language;
 use crate::network::jobs::{JobResult, NetworkJob, PeerMessage, WorkerCommand};
 use crate::tui::TuiState;
 use crate::wallet::{ScanStore, WalletState};
@@ -66,8 +67,10 @@ impl PeerManager {
         tracked_scripts: Vec<Vec<u8>>,
         scan_from_height: u32,
         peer_limit: usize,
+        language: Language,
     ) -> Self {
         let tui_state = TuiState {
+            language,
             network: match network {
                 Network::Mainnet => "Mainnet",
                 Network::Signet => "Signet",
@@ -176,6 +179,7 @@ impl PeerManager {
 
     // Returns whether the event may need job dispatch or a TUI update.
     fn handle_peer_message(&mut self, msg: PeerMessage) -> bool {
+        let lang = self.tui_state.language;
         match msg {
             PeerMessage::Connected { peer_id, address, target_height, services, worker_tx } => {
                 self.tui_state.network_error = None;
@@ -185,8 +189,15 @@ impl PeerManager {
                     self.chain_state.target_height = target_height;
                     self.tui_state.target_height = target_height;
                 }
-                self.tui_state.connected_peers.push((peer_id, address, "Connecté".to_string()));
-                self.log(format!("Peer {} connected", peer_id));
+                self.tui_state.connected_peers.push((
+                    peer_id,
+                    address,
+                    lang.text("Connected", "Connecté").to_string(),
+                ));
+                self.log(match lang {
+                    Language::En => format!("Peer {peer_id} connected"),
+                    Language::Fr => format!("Pair {peer_id} connecté"),
+                });
             }
             PeerMessage::Disconnected { peer_id } => {
                 self.idle_peers.retain(|&id| id != peer_id);
@@ -195,7 +206,10 @@ impl PeerManager {
                 self.tui_state.connected_peers.retain(|(id, _, _)| *id != peer_id);
                 
                 self.requeue_job(peer_id);
-                self.log(format!("Peer {} disconnected", peer_id));
+                self.log(match lang {
+                    Language::En => format!("Peer {peer_id} disconnected"),
+                    Language::Fr => format!("Pair {peer_id} déconnecté"),
+                });
             }
             PeerMessage::Idle { peer_id } => self.mark_idle(peer_id),
             PeerMessage::JobCompleted { peer_id, result } => {
@@ -211,7 +225,13 @@ impl PeerManager {
                     if block.header.get_hash() != *hash
                         || merkle_root.map(|root| root.to_byte_array()) != Some(block.header.merkle_root)
                     {
-                        self.reject_peer(peer_id, "unexpected block or invalid Merkle root");
+                        self.reject_peer(
+                            peer_id,
+                            lang.text(
+                                "Unexpected block or invalid Merkle root",
+                                "Bloc inattendu ou racine de Merkle invalide",
+                            ),
+                        );
                         return true;
                     }
                 }
@@ -233,6 +253,7 @@ impl PeerManager {
     }
 
     fn process_job_result(&mut self, peer_id: usize, job: NetworkJob, result: JobResult) {
+        let lang = self.tui_state.language;
         match result {
             JobResult::HeadersFetched { headers } => {
                 let len = headers.len();
@@ -240,13 +261,22 @@ impl PeerManager {
                     Ok(added) => added,
                     Err(error) => {
                         self.tui_state.headers_ready = false;
-                        self.log(format!("Échec de la synchronisation des en-têtes ({error})"));
+                        self.log(format!(
+                            "{} ({error})",
+                            lang.text(
+                                "Could not sync block headers",
+                                "Échec de la synchronisation des en-têtes"
+                            )
+                        ));
                         return;
                     }
                 };
                 self.tui_state.best_height = self.chain_state.best_block_height;
                 if added > 0 {
-                    self.log(format!("{added} en-tête(s) reçu(s) du pair {peer_id}"));
+                    self.log(match lang {
+                        Language::En => format!("Received {added} header(s) from peer {peer_id}"),
+                        Language::Fr => format!("{added} en-tête(s) reçu(s) du pair {peer_id}"),
+                    });
                 }
 
                 self.tui_state.headers_ready = added == 0 || len < 2000;
@@ -271,16 +301,18 @@ impl PeerManager {
                 self.advance_filter_scan();
             }
             JobResult::CFHeadersFetched { filter_hashes, start_height } => {
-                self.log(format!(
-                    "Fetched {} filter hashes from height {} from peer {}",
-                    filter_hashes.len(), start_height, peer_id,
-                ));
+                let count = filter_hashes.len();
+                self.log(match lang {
+                    Language::En => format!("Received {count} filter hashes from peer {peer_id} starting at block {start_height}"),
+                    Language::Fr => format!("{count} empreintes de filtres reçues du pair {peer_id} à partir du bloc {start_height}"),
+                });
             }
             JobResult::TxBroadcasted => {}
         }
     }
 
     fn start_filter_scan(&mut self, path: &Path) {
+        let lang = self.tui_state.language;
         if self.tracked_scripts.is_empty() {
             return;
         }
@@ -294,14 +326,29 @@ impl PeerManager {
                         self.tui_state.scanned_through = Some(height);
                         self.wallet = wallet;
                         self.update_wallet_view();
-                        self.log(format!("Analyse reprise après le bloc {height}"));
+                        self.log(format!(
+                            "{} {height}",
+                            lang.text("Resuming scan after block", "Analyse reprise après le bloc")
+                        ));
                     }
                     Ok(None) => {}
-                    Err(error) => self.persistence_failed(format!("Reprise du portefeuille impossible ({error})")),
+                    Err(error) => self.persistence_failed(format!(
+                        "{} ({error})",
+                        lang.text(
+                            "Could not resume the wallet scan",
+                            "Reprise du portefeuille impossible"
+                        )
+                    )),
                 }
                 self.scan_store = Some(store);
             }
-            Err(error) => self.persistence_failed(format!("Sauvegarde du portefeuille indisponible ({error})")),
+            Err(error) => self.persistence_failed(format!(
+                "{} ({error})",
+                lang.text(
+                    "Wallet checkpoint unavailable",
+                    "Sauvegarde du portefeuille indisponible"
+                )
+            )),
         }
         self.queue_filter_batches();
     }
@@ -337,6 +384,7 @@ impl PeerManager {
     }
 
     fn receive_filter(&mut self, peer_id: usize, hash: [u8; 32], bytes: &[u8]) -> bool {
+        let lang = self.tui_state.language;
         let Some((NetworkJob::FetchCFilters { start_height, .. }, activity)) =
             self.in_flight.get_mut(&peer_id)
         else {
@@ -345,7 +393,13 @@ impl PeerManager {
         let batch = self.batches.get_mut(start_height).expect("an in-flight scan has a batch");
         let height = batch.next_filter_height;
         if self.chain_state.block_hashes[height as usize - 1] != hash {
-            self.reject_peer(peer_id, "compact filter arrived out of order");
+            self.reject_peer(
+                peer_id,
+                lang.text(
+                    "Compact filter arrived out of order",
+                    "Filtre compact reçu dans le désordre",
+                ),
+            );
             return true;
         }
 
@@ -353,7 +407,10 @@ impl PeerManager {
             .ok()
             .and_then(|filter| filter.checked_match_any(&hash, &self.tracked_scripts))
         else {
-            self.reject_peer(peer_id, "malformed compact filter");
+            self.reject_peer(
+                peer_id,
+                lang.text("Malformed compact filter", "Filtre compact mal formé"),
+            );
             return true;
         };
 
@@ -373,6 +430,7 @@ impl PeerManager {
     }
 
     fn advance_filter_scan(&mut self) {
+        let lang = self.tui_state.language;
         while let Some(mut entry) = self.batches.first_entry() {
             let batch = entry.get_mut();
             if batch.next_filter_height <= batch.end_height || batch.block_pending {
@@ -394,7 +452,13 @@ impl PeerManager {
             let hash = self.chain_state.block_hashes[height as usize - 1];
             if let Some(store) = &mut self.scan_store {
                 if let Err(error) = store.save(height, hash, &self.wallet) {
-                    self.persistence_failed(format!("Sauvegarde impossible au bloc {height} ({error})"));
+                    self.persistence_failed(format!(
+                        "{} {height} ({error})",
+                        lang.text(
+                            "Could not save checkpoint at block",
+                            "Sauvegarde impossible au bloc"
+                        )
+                    ));
                 } else {
                     self.tui_state.persistence_issue = false;
                 }
@@ -409,7 +473,13 @@ impl PeerManager {
             && !self.idle_peers.contains(&peer_id)
         {
             self.idle_peers.push(peer_id);
-            self.update_peer_status(peer_id, "Disponible".to_string());
+            self.update_peer_status(
+                peer_id,
+                self.tui_state
+                    .language
+                    .text("Available", "Disponible")
+                    .to_string(),
+            );
         }
     }
 
@@ -425,7 +495,11 @@ impl PeerManager {
     }
 
     fn reject_peer(&mut self, peer_id: usize, reason: &str) {
-        self.log(format!("Peer {}: {}. Requeueing job.", peer_id, reason));
+        let lang = self.tui_state.language;
+        self.log(match lang {
+            Language::En => format!("Peer {peer_id} · {reason}. Retrying the request."),
+            Language::Fr => format!("Pair {peer_id} · {reason}. Nouvelle tentative."),
+        });
         self.requeue_job(peer_id);
         self.idle_peers.retain(|&id| id != peer_id);
         if let Some(tx) = self.worker_txs.remove(&peer_id) {
@@ -434,6 +508,7 @@ impl PeerManager {
     }
 
     fn assign_jobs(&mut self) {
+        let lang = self.tui_state.language;
         if self.idle_peers.is_empty() {
             return;
         }
@@ -461,11 +536,21 @@ impl PeerManager {
                     if tx.send(WorkerCommand::ExecuteJob(job.clone())).is_ok() {
                         self.in_flight.insert(peer_id, (job.clone(), Instant::now()));
                         let status = match job {
-                            NetworkJob::FetchHeaders { .. } => "En-têtes".to_string(),
-                            NetworkJob::FetchBlock { .. } => "Vérification d’un bloc".to_string(),
-                            NetworkJob::BroadcastTx { .. } => "Diffusion d’une transaction".to_string(),
-                            NetworkJob::FetchCFHeaders { .. } => "En-têtes des filtres".to_string(),
-                            NetworkJob::FetchCFilters { .. } => "Analyse des filtres".to_string(),
+                            NetworkJob::FetchHeaders { .. } => {
+                                lang.text("Headers", "En-têtes").to_string()
+                            }
+                            NetworkJob::FetchBlock { .. } => lang
+                                .text("Verifying a block", "Vérification d’un bloc")
+                                .to_string(),
+                            NetworkJob::BroadcastTx { .. } => lang
+                                .text("Broadcasting a transaction", "Diffusion d’une transaction")
+                                .to_string(),
+                            NetworkJob::FetchCFHeaders { .. } => lang
+                                .text("Filter headers", "En-têtes des filtres")
+                                .to_string(),
+                            NetworkJob::FetchCFilters { .. } => lang
+                                .text("Scanning compact filters", "Analyse des filtres")
+                                .to_string(),
                         };
                         self.update_peer_status(peer_id, status);
                         assigned = true;
@@ -485,6 +570,7 @@ impl PeerManager {
     }
 
     fn check_timeouts(&mut self) {
+        let lang = self.tui_state.language;
         let now = Instant::now();
         let mut timed_out = Vec::new();
 
@@ -495,7 +581,10 @@ impl PeerManager {
         }
 
         for peer_id in timed_out {
-            self.reject_peer(peer_id, "job timed out");
+            self.reject_peer(
+                peer_id,
+                lang.text("Request timed out", "Délai de réponse dépassé"),
+            );
         }
     }
 
@@ -529,7 +618,16 @@ mod tests {
             .collect();
         let (_, peer_rx) = tokio::sync::mpsc::unbounded_channel();
         let (tui_tx, _) = watch::channel(TuiState::default());
-        PeerManager::new(chain, Network::Mainnet, peer_rx, tui_tx, tracked_scripts, scan_from_height, peers)
+        PeerManager::new(
+            chain,
+            Network::Mainnet,
+            peer_rx,
+            tui_tx,
+            tracked_scripts,
+            scan_from_height,
+            peers,
+            Language::En,
+        )
     }
 
     #[test]
