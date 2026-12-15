@@ -34,9 +34,34 @@ cargo run --release -- --address YOUR_BITCOIN_ADDRESS --lang fr
 | Key | Action |
 | --- | --- |
 | ↑ / ↓ | Browse confirmed activity |
-| Enter | Show the transaction amount, block and transaction ID |
+| A | Open the watch list and add a source |
+| Enter | Show the transaction amount, block, confirmations and transaction ID |
 | N | Show peers, filter support and recent network events |
 | Esc / Q | Return to the history / quit |
+
+## Add a watch source
+
+Press **A** and paste an address or a `bitcoin:` URI from the receiving wallet.
+Use **Tab** to enter a name and a starting block, then **Enter** to save. Leave
+the starting block blank to include the full history. The name, source, and
+starting block are saved locally. Start the node again from the same
+directory and network to load the list.
+
+```bash
+cargo run --release -- --address 'bitcoin:bc1q4926xyyuvssxggh6smzvkgcu6qc0jgc4j0nr54' \
+  --scan-from-height 974856
+```
+
+Add a public descriptor from your wallet with `--descriptor "$PUBLIC_DESCRIPTOR"`
+or paste it in the same form. Ranged and multipath descriptors are supported,
+including `wpkh(...)`, `sh(wpkh(...))`, `tr(...)` and compatible Miniscript
+descriptors. The scanner starts with 20 addresses per ranged branch and
+extends the range as it finds activity. When a branch grows, it rescans from
+the starting block to recover earlier payments to newly derived addresses.
+
+The dashboard reports payments first seen after startup when their blocks
+have been checked and applied. It also rings the terminal bell if enabled in
+your terminal. Pass `--no-bell` for visual notifications only.
 
 ## Follow real payments on mainnet
 
@@ -72,19 +97,26 @@ flowchart LR
     E --> F["Save a SQLite checkpoint"]
 ```
 
-- **Starting height.** The filter scan starts at block 1 by default.
-  `--scan-from-height` sets an inclusive starting block when you know the
-  earliest relevant activity. Header sync still runs on a fresh setup.
+- **Starting height.** The scan starts at the earliest starting block in the
+  saved watch list. New sources default to block 1. Set an inclusive starting
+  block with `--scan-from-height` when adding a source with known history.
+  Header sync still runs on a fresh setup.
 - **Peers.** `--peers` accepts 1–16 and defaults to 3. Connected peers that
   serve compact filters can download batches in parallel. The scan can keep up
-  to three batches per configured peer in its window.
+  to three batches per configured peer in its window. On mainnet and signet,
+  filter batches require matching commitments from two distinct peer IPs.
+  Regtest uses the local Bitcoin Core peer. Run it with
+  `-blockfilterindex=1 -peerblockfilters=1`.
 - **Resume.** The node stores block headers in `headers.dat` and keeps up to
-  16 recent wallet checkpoints per scan in `wallet_scan.sqlite3`. Reuse the
-  working directory, network, tracked addresses and starting height to resume.
-  Use separate working directories for mainnet, signet and regtest.
-- **Watch-only.** Use public addresses to monitor confirmed activity. The
-  current wallet supports watching funds. Key management and sending are
-  future work.
+  16 recent wallet checkpoints per scan in `wallet_scan.sqlite3`. After a
+  chain reorganization, it restores the latest compatible checkpoint and
+  scans forward on the higher-work branch. The first run after upgrading
+  rechecks wallets saved before filter verification was introduced. Use
+  separate working directories for mainnet, signet and regtest.
+- **Validation.** The node checks header linkage, difficulty and proof of
+  work, compares compact-filter commitments and checks the transaction Merkle
+  root of matching blocks. This is a light client with a peer quorum for
+  filter data. Run Bitcoin Core for full consensus validation.
 
 The Cargo workspace contains [`node`](node) for networking, scanning, persistence
 and the Ratatui interface, and [`primitives`](primitives) for Bitcoin protocol

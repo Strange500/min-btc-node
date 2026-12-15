@@ -45,10 +45,18 @@ pub struct WalletState {
     pub tx_count: u64,
     #[serde(default)]
     pub last_received: Option<ConfirmedActivity>,
+    #[serde(default)]
+    pub filter_header: Option<[u8; 32]>,
 }
 
 impl WalletState {
-    pub fn apply_block(&mut self, height: u32, block: BlockMessage, scripts: &[Vec<u8>]) {
+    pub fn apply_block(
+        &mut self,
+        height: u32,
+        block: BlockMessage,
+        scripts: &[Vec<u8>],
+    ) -> Vec<ConfirmedActivity> {
+        let mut receipts = Vec::new();
         for tx in block.transactions {
             let mut matched = false;
             let mut spent_sats = 0;
@@ -85,6 +93,7 @@ impl WalletState {
                 };
                 if activity.net_sats() > 0 {
                     self.last_received = Some(activity.clone());
+                    receipts.push(activity.clone());
                 }
                 self.recent_transactions
                     .push(WalletActivity::Confirmed(activity));
@@ -97,6 +106,7 @@ impl WalletState {
             .len()
             .saturating_sub(RECENT_TRANSACTIONS);
         self.recent_transactions.drain(..excess);
+        receipts
     }
 }
 
@@ -117,7 +127,9 @@ impl ScanStore {
         let mut canonical_scripts: Vec<&[u8]> = scripts.iter().map(Vec::as_slice).collect();
         canonical_scripts.sort_unstable();
         canonical_scripts.dedup();
-        let mut identity = network.genesis_hash().to_vec();
+        // Old scans did not verify compact filter hashes.
+        let mut identity = b"verified-filters-v1".to_vec();
+        identity.extend_from_slice(&network.genesis_hash());
         identity.extend_from_slice(&start_height.to_le_bytes());
         for script in canonical_scripts {
             identity.extend_from_slice(&(script.len() as u64).to_le_bytes());
@@ -211,6 +223,7 @@ mod tests {
             recent_transactions: vec![WalletActivity::Legacy("received".into())],
             tx_count: 1,
             last_received: None,
+            filter_header: None,
         };
         store.save(1, [1; 32], &wallet).unwrap();
         store.save(2, [2; 32], &WalletState::default()).unwrap();

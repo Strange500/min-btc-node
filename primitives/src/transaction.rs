@@ -73,7 +73,7 @@ impl TxMessage {
             tx_in_count = read_varint(&mut chain)?;
         }
 
-        let mut tx_in = Vec::with_capacity(tx_in_count as usize);
+        let mut tx_in = Vec::new();
         if tx_in_count == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Transaction must have at least one input"));
         }
@@ -82,13 +82,13 @@ impl TxMessage {
         }
 
         let tx_out_count = read_varint(reader)?;
-        let mut tx_out = Vec::with_capacity(tx_out_count as usize);
+        let mut tx_out = Vec::new();
         for _ in 0..tx_out_count {
             tx_out.push(TxOut::read(reader)?);
         }
 
         let tx_witness = if has_witness {
-            let mut witnesses = Vec::with_capacity(tx_in_count as usize);
+            let mut witnesses = Vec::new();
             for _ in 0..tx_in_count {
                 witnesses.push(TxMessageWitness::read(reader)?);
             }
@@ -196,12 +196,23 @@ impl TxMessage {
     }
 }
 
+fn read_transaction_bytes(reader: &mut impl Read, length: u64) -> io::Result<Vec<u8>> {
+    if length > 4_000_000 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized transaction field"));
+    }
+    let mut bytes = Vec::new();
+    reader.take(length).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(bytes)
+}
+
 impl TxIn {
     pub fn read(reader: &mut impl Read) -> io::Result<Self> {
         let prev_txid = Outpoint::read(reader)?;
         let script_length = read_varint(reader)?;
-        let mut script_sig = vec![0u8; script_length as usize];
-        reader.read_exact(&mut script_sig)?;
+        let script_sig = read_transaction_bytes(reader, script_length)?;
         let mut buf4 = [0u8; 4];
         reader.read_exact(&mut buf4)?;
         let sequence = u32::from_le_bytes(buf4);
@@ -226,8 +237,7 @@ impl TxOut {
         reader.read_exact(&mut buf8)?;
         let value = i64::from_le_bytes(buf8);
         let pk_script_length = read_varint(reader)?;
-        let mut pk_script = vec![0u8; pk_script_length as usize];
-        reader.read_exact(&mut pk_script)?;
+        let pk_script = read_transaction_bytes(reader, pk_script_length)?;
         Ok(TxOut { value,  pk_script })
     }
 }
@@ -235,7 +245,7 @@ impl TxOut {
 impl TxMessageWitness {
     pub fn read(reader: &mut impl Read) -> io::Result<Self> {
         let witness_count = read_varint(reader)?;
-        let mut witness = Vec::with_capacity(witness_count as usize);
+        let mut witness = Vec::new();
         for _ in 0..witness_count {
             witness.push(TxWitness::read(reader)?);
         }
@@ -246,8 +256,7 @@ impl TxMessageWitness {
 impl TxWitness {
     pub fn read(reader: &mut impl Read) -> io::Result<Self> {
         let witness_length = read_varint(reader)?;
-        let mut witness_data = vec![0u8; witness_length as usize];
-        reader.read_exact(&mut witness_data)?;
+        let witness_data = read_transaction_bytes(reader, witness_length)?;
         Ok(TxWitness { witness_data })
     }
 }

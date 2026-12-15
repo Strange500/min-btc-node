@@ -1,18 +1,31 @@
-use std::{io, time::Duration};
+mod watch_form;
+
+use std::{
+    io::{self, Write},
+    time::Duration,
+};
 
 use ratatui::{
     Frame,
-    crossterm::event::{self, Event, KeyCode, KeyEventKind},
+    crossterm::{
+        event::{
+            self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+            KeyModifiers,
+        },
+        execute,
+    },
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Borders, Cell, LineGauge, Padding, Paragraph, Row, Table, TableState, Wrap},
 };
 use time::OffsetDateTime;
-use tokio::sync::watch;
+use tokio::sync::{mpsc::UnboundedSender, watch};
 
 use crate::language::Language;
+use crate::network::jobs::PeerMessage;
 use crate::wallet::{ConfirmedActivity, WalletActivity};
+use watch_form::WatchForm;
 
 const BACKGROUND: Color = Color::Rgb(14, 19, 27);
 const SURFACE: Color = Color::Rgb(23, 31, 43);
@@ -23,6 +36,13 @@ const MUTED: Color = Color::Rgb(161, 177, 196);
 const GOLD: Color = Color::Rgb(249, 191, 111);
 const GREEN: Color = Color::Rgb(121, 227, 181);
 const BLUE: Color = Color::Rgb(134, 196, 255);
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct PaymentNotice {
+    pub sequence: u64,
+    pub count: usize,
+    pub latest: ConfirmedActivity,
+}
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct TuiState {
@@ -38,6 +58,7 @@ pub struct TuiState {
     pub filters_checked: u32,
     pub verifying_blocks: bool,
     pub filter_peers: usize,
+    pub required_filter_peers: usize,
     pub peer_limit: usize,
     pub persistence_issue: bool,
     pub network_error: Option<String>,
@@ -47,6 +68,11 @@ pub struct TuiState {
     pub last_received: Option<ConfirmedActivity>,
     pub connected_peers: Vec<(usize, String, String)>,
     pub logs: Vec<String>,
+    pub watched_sources: Vec<String>,
+    pub watch_message: Option<(bool, String)>,
+    pub watch_blocked: bool,
+    pub reorg_recovery: bool,
+    pub payment_notice: Option<PaymentNotice>,
 }
 
 impl TuiState {
@@ -93,6 +119,24 @@ impl TuiState {
                 MUTED,
             );
         }
+        if self.watch_blocked {
+            return (
+                lang.text(
+                    "Scan paused · could not save discovery",
+                    "Analyse suspendue · sauvegarde impossible",
+                ),
+                GOLD,
+            );
+        }
+        if self.reorg_recovery && !self.wallet_is_current() {
+            return (
+                lang.text(
+                    "Recovering after a chain reorganization",
+                    "Reprise après réorganisation de la chaîne",
+                ),
+                GOLD,
+            );
+        }
         if self.verifying_blocks {
             return (
                 lang.text("Verifying payments", "Vérification des paiements"),
@@ -100,11 +144,11 @@ impl TuiState {
             );
         }
         if !self.wallet_is_current() {
-            return if self.filter_peers == 0 {
+            return if self.filter_peers < self.required_filter_peers {
                 (
                     lang.text(
-                        "Waiting for a compatible peer",
-                        "En attente d’un pair compatible",
+                        "Waiting for independent filter peers",
+                        "En attente de pairs de filtres indépendants",
                     ),
                     GOLD,
                 )
@@ -134,6 +178,7 @@ enum View {
     History,
     Transaction(WalletActivity),
     Network,
+    Watch,
 }
 
 #[derive(Default)]
@@ -142,13 +187,24 @@ struct Dashboard {
     selected: usize,
     panel_scroll: u16,
     panel_scroll_limit: u16,
+    watch_form: WatchForm,
 }
 
 impl Dashboard {
-    fn handle_key(&mut self, key: KeyCode, state: &TuiState) -> bool {
+    fn handle_key(
+        &mut self,
+        key: KeyCode,
+        state: &TuiState,
+        sender: &UnboundedSender<PeerMessage>,
+    ) -> bool {
+        if self.view == View::Watch && key != KeyCode::Esc {
+            self.watch_form.key(key, sender);
+            return true;
+        }
         match key {
             KeyCode::Char('q' | 'Q') => return false,
             KeyCode::Esc => self.view = View::History,
+            KeyCode::Char('a' | 'A') => self.view = View::Watch,
             KeyCode::Char('n' | 'N') => {
                 self.view = if self.view == View::Network {
                     View::History
@@ -196,7 +252,9 @@ impl Dashboard {
         let area = area.inner(ratatui::layout::Margin::new(margin, 0));
         let wide = area.width >= 74;
         let short = area.height < 23;
-        let summary_height = if wide {
+        let summary_height = if self.view == View::Watch {
+            0
+        } else if wide {
             5
         } else if short {
             6
@@ -206,7 +264,7 @@ impl Dashboard {
         let [header, summary, progress, history, footer] = Layout::vertical([
             Constraint::Length(if short { 1 } else { 2 }),
             Constraint::Length(summary_height),
-            Constraint::Length(3),
+            Constraint::Length(if self.view == View::Watch { 0 } else { 4 }),
             Constraint::Min(2),
             Constraint::Length(1),
         ])
@@ -220,12 +278,15 @@ impl Dashboard {
             ])),
             header,
         );
-        render_summary(frame, summary, state, wide, short);
-        render_status(frame, progress, state);
+        if self.view != View::Watch {
+            render_summary(frame, summary, state, wide, short);
+            render_status(frame, progress, state);
+        }
         match &self.view {
+            View::Watch => self.watch_form.render(frame, history, state),
             View::History => self.render_history(frame, history, state),
             View::Transaction(activity) => {
-                let (title, lines) = transaction_details(activity, lang);
+                let (title, lines) = transaction_details(activity, state);
                 self.panel_scroll_limit =
                     render_details(frame, history, title, lines, self.panel_scroll);
             }
@@ -239,28 +300,27 @@ impl Dashboard {
                 );
             }
         }
-        let shortcuts = if self.view != View::History {
-            if wide {
-                lang.text(
-                    "Esc Back   ↑↓ Browse   N Network   Q Quit",
-                    "Échap Retour   ↑↓ Parcourir   N Réseau   Q Quitter",
-                )
-            } else {
-                lang.text(
-                    "Esc Back   ↑↓   N Network   Q Quit",
-                    "Échap Retour   ↑↓   N Réseau   Q Quitter",
-                )
-            }
-        } else if wide {
-            lang.text(
-                "↑↓ Browse   Enter Details   N Network   Q Quit",
-                "↑↓ Parcourir   Entrée Détails   N Réseau   Q Quitter",
-            )
-        } else {
-            lang.text(
-                "↑↓   Enter Details   N Network   Q Quit",
-                "↑↓   Entrée Détails   N Réseau   Q Quitter",
-            )
+        let shortcuts = match self.view {
+            View::Watch => lang.text(
+                "Tab Field   Enter Save   Esc Back",
+                "Tab Champ   Entrée Enregistrer   Échap",
+            ),
+            View::History if wide => lang.text(
+                "↑↓ Browse   Enter Details   A Watch   N Network   Q Quit",
+                "↑↓ Parcourir   Entrée Détails   A Suivi   N Réseau   Q Quitter",
+            ),
+            View::History => lang.text(
+                "↑↓ Enter   A Watch   N Net   Q Quit",
+                "↑↓ Entrée   A Suivi   N Réseau   Q Quit",
+            ),
+            _ if wide => lang.text(
+                "Esc Back   ↑↓ Scroll   A Watch   N Network   Q Quit",
+                "Échap Retour   ↑↓ Parcourir   A Suivi   N Réseau   Q Quitter",
+            ),
+            _ => lang.text(
+                "Esc Back   ↑↓   A Watch   N Net   Q Quit",
+                "Échap   ↑↓   A Suivi   N Réseau   Q Quit",
+            ),
         };
         frame.render_widget(
             Paragraph::new(shortcuts).style(Style::new().fg(MUTED)),
@@ -282,8 +342,8 @@ impl Dashboard {
         if state.activity.is_empty() {
             let message = if !state.tracking {
                 lang.text(
-                    "Add an address with --address to track payments.",
-                    "Ajoutez une adresse avec --address pour suivre vos paiements.",
+                    "Press A to add an address or paste a Bitcoin URI.",
+                    "Appuie sur A pour ajouter une adresse ou coller une URI Bitcoin.",
                 )
             } else if !state.wallet_is_current() {
                 lang.text(
@@ -482,7 +542,7 @@ fn render_status(frame: &mut Frame, area: Rect, state: &TuiState) {
             MUTED,
         ));
     }
-    let [headline, meter, save] = Layout::vertical([Constraint::Length(1); 3]).areas(area);
+    let [headline, meter, save, notice] = Layout::vertical([Constraint::Length(1); 4]).areas(area);
     frame.render_widget(Paragraph::new(Line::from(caption)), headline);
 
     let (done, total, name) = if !state.headers_ready {
@@ -554,12 +614,39 @@ fn render_status(frame: &mut Frame, area: Rect, state: &TuiState) {
             save,
         );
     }
+    if let Some(payment) = &state.payment_notice {
+        let amount = signed_btc(payment.latest.net_sats(), lang);
+        let message = if payment.count == 1 {
+            format!(
+                "{} · {amount} BTC",
+                lang.text("Payment confirmed", "Paiement confirmé")
+            )
+        } else {
+            format!(
+                "{} {} · {} {amount} BTC",
+                payment.count,
+                lang.text("payments confirmed", "paiements confirmés"),
+                lang.text("latest", "dernier")
+            )
+        };
+        frame.render_widget(Paragraph::new(bold(message, GREEN)), notice);
+    }
 }
 
-fn transaction_details(activity: &WalletActivity, lang: Language) -> (&'static str, Vec<Line<'_>>) {
+fn transaction_details<'a>(
+    activity: &'a WalletActivity,
+    state: &TuiState,
+) -> (&'static str, Vec<Line<'a>>) {
+    let lang = state.language;
     match activity {
         WalletActivity::Confirmed(entry) => {
             let net = entry.net_sats();
+            let confirmations = state.best_height.saturating_sub(entry.height) + 1;
+            let unit = if confirmations == 1 {
+                "confirmation"
+            } else {
+                "confirmations"
+            };
             (
                 activity_label(net, lang),
                 vec![
@@ -576,6 +663,7 @@ fn transaction_details(activity: &WalletActivity, lang: Language) -> (&'static s
                         ),
                         MUTED,
                     )),
+                    Line::from(styled(format!("{confirmations} {unit}"), GREEN)),
                     Line::from(format!(
                         "{} {} BTC",
                         lang.text("Wallet credit", "Crédit au portefeuille"),
@@ -748,15 +836,35 @@ fn bold<'a>(value: impl Into<std::borrow::Cow<'a, str>>, color: Color) -> Span<'
     Span::styled(value, Style::new().fg(color).add_modifier(Modifier::BOLD))
 }
 
-pub async fn run_tui(mut state_rx: watch::Receiver<TuiState>) -> io::Result<()> {
+pub async fn run_tui(
+    mut state_rx: watch::Receiver<TuiState>,
+    sender: UnboundedSender<PeerMessage>,
+    bell: bool,
+) -> io::Result<()> {
     let mut terminal = ratatui::try_init()?;
     let result = (|| {
+        execute!(io::stdout(), EnableBracketedPaste)?;
+        let mut seen_notice = 0;
         let mut dashboard = Dashboard::default();
         let mut state = state_rx.borrow_and_update().clone();
         let mut redraw = true;
         loop {
             if state_rx.has_changed().unwrap_or(false) {
                 state = state_rx.borrow_and_update().clone();
+                if matches!(&dashboard.view, View::Transaction(activity) if !state.activity.contains(activity))
+                {
+                    dashboard.view = View::History;
+                }
+                if let Some(notice) = &state.payment_notice {
+                    if notice.sequence > seen_notice {
+                        seen_notice = notice.sequence;
+                        if bell {
+                            let mut stdout = io::stdout().lock();
+                            stdout.write_all(b"\x07")?;
+                            stdout.flush()?;
+                        }
+                    }
+                }
                 dashboard.selected = dashboard
                     .selected
                     .min(state.activity.len().saturating_sub(1));
@@ -769,9 +877,18 @@ pub async fn run_tui(mut state_rx: watch::Receiver<TuiState>) -> io::Result<()> 
             if event::poll(Duration::from_millis(100))? {
                 match event::read()? {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
-                        if !dashboard.handle_key(key.code, &state) {
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && key.code == KeyCode::Char('c')
+                        {
                             return Ok(());
                         }
+                        if !dashboard.handle_key(key.code, &state, &sender) {
+                            return Ok(());
+                        }
+                        redraw = true;
+                    }
+                    Event::Paste(value) if dashboard.view == View::Watch => {
+                        dashboard.watch_form.insert(value.trim());
                         redraw = true;
                     }
                     Event::Resize(..) => {
@@ -783,6 +900,7 @@ pub async fn run_tui(mut state_rx: watch::Receiver<TuiState>) -> io::Result<()> 
             }
         }
     })();
+    let paste_disabled = execute!(io::stdout(), DisableBracketedPaste);
     let restored = ratatui::try_restore();
-    result.and(restored)
+    result.and(paste_disabled).and(restored)
 }
