@@ -62,13 +62,17 @@ struct Args {
     /// First block height to scan for wallet activity (inclusive).
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     scan_from_height: u32,
+
+    /// Maximum peer connections and concurrent compact-filter batches.
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=16))]
+    peers: u8,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let network: Network = args.network.into();
-    let pool_size = 3;
+    let pool_size = usize::from(args.peers);
 
     // Load chain state and recover headers
     let mut chain_state = chain::ChainState::new();
@@ -167,6 +171,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tui_tx,
         tracked_scripts,
         args.scan_from_height,
+        pool_size,
     );
     let manager_tx = event_tx.clone();
     
@@ -174,58 +179,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         manager.run().await;
     });
 
-    let network_clone = network.clone();
-    let _ = manager_tx.send(PeerMessage::LogInfo(format!("Démarrage sur {:?} avec un pool de {} pairs...", network_clone, pool_size)));
-    
-    // Blocking DNS lookup
-    let dns_tx = manager_tx.clone();
-    let peer_pool = tokio::task::spawn_blocking(move || network::discover_peers(network_clone, &dns_tx)).await.unwrap();
-    if peer_pool.is_empty() {
-        let _ = manager_tx.send(PeerMessage::LogError("Impossible de trouver des nœuds via DNS !".to_string()));
-    } else {
-        let _ = manager_tx.send(PeerMessage::LogInfo(format!("📍 {} adresses récupérées.", peer_pool.len())));
-    }
+    tokio::spawn(async move {
+        let network_clone = network.clone();
+        let _ = manager_tx.send(PeerMessage::LogInfo(format!("Démarrage sur {:?} avec un pool de {} pairs...", network_clone, pool_size)));
 
-    let peer_pool = Arc::new(peer_pool);
-    let peer_index = Arc::new(AtomicUsize::new(0));
-
-    if !peer_pool.is_empty() {
-        for peer_idx in 0..pool_size {
-            let peer_pool = peer_pool.clone();
-            let peer_index = peer_index.clone();
-            let network_inner = network.clone();
-            let manager_tx_inner = manager_tx.clone();
-            
-            tokio::spawn(async move {
-                loop {
-                    let idx = peer_index.fetch_add(1, Ordering::SeqCst) % peer_pool.len();
-                    let target_peer = peer_pool[idx];
-
-                    let connect_result = timeout(Duration::from_secs(5), TcpStream::connect(&target_peer)).await;
-                    match connect_result {
-                        Ok(Ok(stream)) => {
-                            if let Err(e) = network::peer::run_worker(
-                                stream,
-                                network_inner.clone(),
-                                peer_idx,
-                                target_peer,
-                                manager_tx_inner.clone(),
-                            ).await {
-                                let _ = manager_tx_inner.send(PeerMessage::LogError(format!("❌ Erreur {} : {}", target_peer, e)));
-                            }
-                        }
-                        Ok(Err(_)) => { /* ignore silent failure */ }
-                        Err(_) => { /* timeout */ }
-                    }
-                    
-                    let _ = manager_tx_inner.send(PeerMessage::Disconnected {
-                        peer_id: peer_idx,
-                    });
-                    sleep(Duration::from_secs(5)).await;
-                }
-            });
+        // Blocking DNS lookup
+        let dns_tx = manager_tx.clone();
+        let peer_pool = tokio::task::spawn_blocking(move || network::discover_peers(network_clone, &dns_tx)).await.unwrap();
+        if peer_pool.is_empty() {
+            let _ = manager_tx.send(PeerMessage::DiscoveryFailed("Aucun pair trouvé via DNS.".to_string()));
+        } else {
+            let _ = manager_tx.send(PeerMessage::LogInfo(format!("📍 {} adresses récupérées.", peer_pool.len())));
         }
-    }
+
+        let peer_pool = Arc::new(peer_pool);
+        let peer_index = Arc::new(AtomicUsize::new(0));
+
+        if !peer_pool.is_empty() {
+            for peer_idx in 0..pool_size.min(peer_pool.len()) {
+                let peer_pool = peer_pool.clone();
+                let peer_index = peer_index.clone();
+                let network_inner = network.clone();
+                let manager_tx_inner = manager_tx.clone();
+
+                tokio::spawn(async move {
+                    loop {
+                        let idx = peer_index.fetch_add(1, Ordering::SeqCst) % peer_pool.len();
+                        let target_peer = peer_pool[idx];
+
+                        let connect_result = timeout(Duration::from_secs(5), TcpStream::connect(&target_peer)).await;
+                        match connect_result {
+                            Ok(Ok(stream)) => {
+                                if let Err(e) = network::peer::run_worker(
+                                    stream,
+                                    network_inner.clone(),
+                                    peer_idx,
+                                    target_peer,
+                                    manager_tx_inner.clone(),
+                                ).await {
+                                    let _ = manager_tx_inner.send(PeerMessage::LogError(format!("❌ Erreur {} : {}", target_peer, e)));
+                                }
+                            }
+                            Ok(Err(_)) => { /* ignore silent failure */ }
+                            Err(_) => { /* timeout */ }
+                        }
+
+                        let _ = manager_tx_inner.send(PeerMessage::Disconnected {
+                            peer_id: peer_idx,
+                        });
+                        sleep(Duration::from_secs(5)).await;
+                    }
+                });
+            }
+        }
+    });
 
     // Run TUI on the main thread
     tui::run_tui(tui_rx).await?;

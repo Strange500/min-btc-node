@@ -3,7 +3,7 @@ use primitives::messages::{BlockHeader, BlockMessage, TxMessage};
 #[derive(Debug, Clone)]
 pub enum NetworkJob {
     FetchHeaders { locator_hash: [u8; 32] },
-    FetchBlock { hash: [u8; 32] },
+    FetchBlock { height: u32, hash: [u8; 32] },
     BroadcastTx { tx: TxMessage },
     FetchCFHeaders { start_height: u32, stop_hash: [u8; 32] },
     FetchCFilters { start_height: u32, stop_hash: [u8; 32] },
@@ -41,9 +41,7 @@ pub enum PeerMessage {
         block_hash: [u8; 32],
         filter_bytes: Vec<u8>,
     },
-    NewTransaction {
-        tx: TxMessage,
-    },
+    DiscoveryFailed(String),
     LogInfo(String),
     LogError(String),
 }

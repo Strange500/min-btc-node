@@ -88,6 +88,20 @@ Up to 16 checkpoints per scan are retained. The node only restores a checkpoint
 whose block hash matches the local headers at that height. With no matching
 checkpoint, it starts again at the configured height.
 
+The wallet dashboard shows the confirmed balance, the latest net incoming
+payment and the recent confirmed activity. Use the arrow keys to select a
+transaction, Enter to view its details, N for network diagnostics and Q to
+quit. The node checks for new block headers every 30 seconds when its current
+wallet scan is complete.
+
+Use `--peers 6` to allow up to six peer connections and six filter batches in
+parallel. The default is three and the supported range is 1–16. Actual filter
+concurrency depends on how many connected peers support compact filters.
+
+Existing SQLite checkpoints retain their balance and transaction identifiers.
+The displayed amounts and dates are available for payments processed by this
+version of the wallet.
+
 docs used: 
 https://learnmeabitcoin.com  
 https://en.bitcoin.it  

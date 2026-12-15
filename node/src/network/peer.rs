@@ -60,9 +60,6 @@ pub async fn run_worker(
                                 let pong = MessageCommand::Pong(nonce);
                                 stream.write_all(&pong.encode()?.encode(network.clone())).await?;
                             }
-                            MessageCommand::Tx(tx) => {
-                                let _ = manager_tx.send(PeerMessage::NewTransaction { tx });
-                            }
                             MessageCommand::Header(msg) => {
                                 if let Some(NetworkJob::FetchHeaders { .. }) = current_job {
                                     current_job = None;
@@ -133,7 +130,7 @@ pub async fn run_worker(
                             NetworkJob::FetchHeaders { locator_hash } => {
                                 MessageCommand::GetHeaders(primitives::messages::GetHeadersMessage::new(*locator_hash))
                             }
-                            NetworkJob::FetchBlock { hash } => {
+                            NetworkJob::FetchBlock { hash, .. } => {
                                 MessageCommand::GetData(primitives::messages::GetDataMessage {
                                     inventory: vec![primitives::messages::InventoryVector {
                                         inv_type: primitives::messages::ObjectType::MsgBlock,
