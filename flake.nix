@@ -13,7 +13,7 @@
       in
       {
         packages.default = pkgs.rustPlatform.buildRustPackage {
-          pname = "btc-new";
+          pname = "bitcoin-mini-node";
           version = "0.1.0";
           src = ./.;
           cargoLock = {
