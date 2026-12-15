@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use primitives::network::Network;
 
@@ -25,7 +25,6 @@ pub async fn run_worker(
 
     let mut buffer = [0u8; 4096];
     let mut pending_bytes = Vec::new();
-    let mut target_height = 0;
 
     let mut current_job: Option<NetworkJob> = None;
 
@@ -46,7 +45,7 @@ pub async fn run_worker(
                     if let Some(message) = MessageCommand::from_packet(&packet) {
                         match message {
                             MessageCommand::Version(v) => {
-                                target_height = v.start_height as u32;
+                                let target_height = v.start_height as u32;
                                 let _ = manager_tx.send(PeerMessage::Connected {
                                     peer_id,
                                     address: target_peer.to_string(),
@@ -66,49 +65,45 @@ pub async fn run_worker(
                             }
                             MessageCommand::Header(msg) => {
                                 if let Some(NetworkJob::FetchHeaders { .. }) = current_job {
+                                    current_job = None;
                                     let headers = msg.headers;
                                     let _ = manager_tx.send(PeerMessage::JobCompleted {
                                         peer_id,
-                                        job: current_job.take().unwrap(),
                                         result: JobResult::HeadersFetched { headers },
                                     });
                                 }
                             }
                             MessageCommand::Block(msg) => {
                                 if let Some(NetworkJob::FetchBlock { .. }) = current_job {
+                                    current_job = None;
                                     let _ = manager_tx.send(PeerMessage::JobCompleted {
                                         peer_id,
-                                        job: current_job.take().unwrap(),
                                         result: JobResult::BlockFetched { block: msg },
                                     });
                                 }
                             }
                             MessageCommand::CFHeaders(msg) => {
                                 if let Some(NetworkJob::FetchCFHeaders { start_height, .. }) = current_job {
+                                    current_job = None;
                                     let _ = manager_tx.send(PeerMessage::JobCompleted {
                                         peer_id,
-                                        job: current_job.take().unwrap(),
                                         result: JobResult::CFHeadersFetched { filter_hashes: msg.filter_hashes, start_height },
                                     });
                                 }
                             }
                             MessageCommand::CFilter(msg) => {
-                                if let Some(NetworkJob::FetchCFilters { stop_hash, .. }) = current_job.clone() {
-                                    let is_last = msg.block_hash == stop_hash;
-                                    
-                                    if is_last {
-                                        let _ = manager_tx.send(PeerMessage::JobCompleted {
-                                            peer_id,
-                                            job: current_job.take().unwrap(),
-                                            result: JobResult::CFilterFetched { block_hash: msg.block_hash, filter_bytes: msg.filter_bytes },
-                                        });
-                                    } else {
-                                        // Intermediate filter result, keep job active
-                                        let _ = manager_tx.send(PeerMessage::IntermediateResult {
-                                            peer_id,
-                                            result: JobResult::CFilterFetched { block_hash: msg.block_hash, filter_bytes: msg.filter_bytes },
-                                        });
+                                if let Some(NetworkJob::FetchCFilters { stop_hash, .. }) = current_job.as_ref() {
+                                    if msg.filter_type != 0 {
+                                        continue;
                                     }
+                                    if msg.block_hash == *stop_hash {
+                                        current_job = None;
+                                    }
+                                    let _ = manager_tx.send(PeerMessage::FilterReceived {
+                                        peer_id,
+                                        block_hash: msg.block_hash,
+                                        filter_bytes: msg.filter_bytes,
+                                    });
                                 }
                             }
                             MessageCommand::Verack => {
@@ -134,84 +129,47 @@ pub async fn run_worker(
                         break;
                     }
                     WorkerCommand::ExecuteJob(job) => {
-                        current_job = Some(job.clone());
-                        match &job {
+                        let request = match &job {
                             NetworkJob::FetchHeaders { locator_hash } => {
-                                let getheaders = MessageCommand::GetHeaders(primitives::messages::GetHeadersMessage::new(locator_hash.clone()));
-                                if let Err(e) = stream.write_all(&getheaders.encode()?.encode(network.clone())).await {
-                                    let _ = manager_tx.send(PeerMessage::JobCompleted {
-                                        peer_id, job, result: JobResult::Failed(e.to_string())
-                                    });
-                                    break;
-                                }
+                                MessageCommand::GetHeaders(primitives::messages::GetHeadersMessage::new(*locator_hash))
                             }
                             NetworkJob::FetchBlock { hash } => {
-                                let getdata = MessageCommand::GetData(primitives::messages::GetDataMessage {
+                                MessageCommand::GetData(primitives::messages::GetDataMessage {
                                     inventory: vec![primitives::messages::InventoryVector {
                                         inv_type: primitives::messages::ObjectType::MsgBlock,
-                                        hash: hash.clone(),
+                                        hash: *hash,
                                     }],
-                                });
-                                if let Err(e) = stream.write_all(&getdata.encode()?.encode(network.clone())).await {
-                                    let _ = manager_tx.send(PeerMessage::JobCompleted {
-                                        peer_id, job, result: JobResult::Failed(e.to_string())
-                                    });
-                                    break;
-                                }
+                                })
                             }
-                            NetworkJob::BroadcastTx { tx } => {
-                                let tx_msg = MessageCommand::Tx(tx.clone());
-                                if let Err(e) = stream.write_all(&tx_msg.encode()?.encode(network.clone())).await {
-                                    let _ = manager_tx.send(PeerMessage::JobCompleted {
-                                        peer_id, job, result: JobResult::Failed(e.to_string())
-                                    });
-                                    break;
-                                } else {
-                                    let _ = manager_tx.send(PeerMessage::JobCompleted {
-                                        peer_id, job, result: JobResult::TxBroadcasted
-                                    });
-                                }
-                            }
+                            NetworkJob::BroadcastTx { tx } => MessageCommand::Tx(tx.clone()),
                             NetworkJob::FetchCFHeaders { start_height, stop_hash } => {
-                                let req = MessageCommand::GetCFHeaders(primitives::messages::GetCFHeadersMessage {
-                                    filter_type: 0x00,
+                                MessageCommand::GetCFHeaders(primitives::messages::GetCFHeadersMessage {
+                                    filter_type: 0,
                                     start_height: *start_height,
-                                    stop_hash: stop_hash.clone(),
-                                });
-                                if let Err(e) = stream.write_all(&req.encode()?.encode(network.clone())).await {
-                                    let _ = manager_tx.send(PeerMessage::JobCompleted {
-                                        peer_id, job, result: JobResult::Failed(e.to_string())
-                                    });
-                                    break;
-                                }
+                                    stop_hash: *stop_hash,
+                                })
                             }
                             NetworkJob::FetchCFilters { start_height, stop_hash } => {
-                                let req = MessageCommand::GetCFilters(primitives::messages::GetCFiltersMessage {
-                                    filter_type: 0x00,
+                                MessageCommand::GetCFilters(primitives::messages::GetCFiltersMessage {
+                                    filter_type: 0,
                                     start_height: *start_height,
-                                    stop_hash: stop_hash.clone(),
-                                });
-                                if let Err(e) = stream.write_all(&req.encode()?.encode(network.clone())).await {
-                                    let _ = manager_tx.send(PeerMessage::JobCompleted {
-                                        peer_id, job, result: JobResult::Failed(e.to_string())
-                                    });
-                                    break;
-                                }
+                                    stop_hash: *stop_hash,
+                                })
                             }
+                        };
+                        stream.write_all(&request.encode()?.encode(network)).await?;
+                        if matches!(job, NetworkJob::BroadcastTx { .. }) {
+                            let _ = manager_tx.send(PeerMessage::JobCompleted {
+                                peer_id,
+                                result: JobResult::TxBroadcasted,
+                            });
+                        } else {
+                            current_job = Some(job);
                         }
                     }
                 }
             }
         }
-    }
-
-    // Cleanup
-    if let Some(job) = current_job {
-        let _ = manager_tx.send(PeerMessage::JobCompleted {
-            peer_id,
-            job,
-            result: JobResult::Failed("Connection closed".to_string()),
-        });
     }
 
     Ok(())

@@ -31,12 +31,59 @@ impl<'a> BitStream<'a> {
         Some(bit == 1)
     }
 
-    pub fn read_bits(&mut self, n: u8) -> Option<u64> {
-        let mut val = 0;
-        for _ in 0..n {
-            val = (val << 1) | (if self.read_bit()? { 1 } else { 0 });
+    pub fn read_bits(&mut self, mut remaining: u8) -> Option<u64> {
+        let mut value = 0;
+        while remaining != 0 {
+            let byte = *self.data.get(self.offset)?;
+            let available = 8 - self.bit_offset;
+            let take = remaining.min(available);
+            let mask = (1u64 << take) - 1;
+            value = (value << take) | (u64::from(byte >> (available - take)) & mask);
+
+            remaining -= take;
+            self.bit_offset += take;
+            if self.bit_offset == 8 {
+                self.bit_offset = 0;
+                self.offset += 1;
+            }
         }
-        Some(val)
+        Some(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BASIC_FILTER_P, BitStream};
+
+    #[test]
+    fn reads_rice_remainders_at_every_bit_offset() {
+        let data = [0x93, 0x4d, 0xc5, 0xa2];
+        for offset in 0..8 {
+            let mut stream = BitStream::new(&data);
+            let mut reference = BitStream::new(&data);
+            for _ in 0..offset {
+                stream.read_bit();
+                reference.read_bit();
+            }
+            let expected = (0..BASIC_FILTER_P).fold(0, |value, _| {
+                (value << 1) | u64::from(reference.read_bit().unwrap())
+            });
+
+            assert_eq!(stream.read_bits(BASIC_FILTER_P), Some(expected));
+            assert_eq!(stream.read_bit(), reference.read_bit());
+            assert_eq!(stream.read_bits(BASIC_FILTER_P), None);
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_filters_and_nonzero_padding() {
+        use super::GCSFilter;
+
+        let decode = |bytes| GCSFilter::new(bytes).unwrap().checked_match_any(&[0; 32], &[]);
+        assert_eq!(decode(&[0]), Some(false));
+        assert_eq!(decode(&[1, 0, 0, 0]), Some(false));
+        assert_eq!(decode(&[1, 0, 0]), None);
+        assert_eq!(decode(&[1, 0, 0, 1]), None);
     }
 }
 
@@ -62,67 +109,62 @@ impl GCSFilter {
     }
 
     /// Checks if any of the given items match the filter.
-    /// `block_hash` is used as the SipHash key.
     pub fn match_any(&self, block_hash: &[u8; 32], items: &[Vec<u8>]) -> bool {
-        if self.n == 0 || items.is_empty() {
-            return false;
+        self.checked_match_any(block_hash, items).unwrap_or(false)
+    }
+
+    /// Matches a basic filter and returns None if its encoding is incomplete or invalid.
+    pub fn checked_match_any(&self, block_hash: &[u8; 32], items: &[Vec<u8>]) -> Option<bool> {
+        // Each entry needs at least one unary bit plus the fixed-width remainder.
+        if self.n > u64::from(u32::MAX)
+            || u128::from(self.n) * u128::from(self.p + 1) > self.encoded_data.len() as u128 * 8
+        {
+            return None;
         }
 
-        let mut key = [0u8; 16];
-        key.copy_from_slice(&block_hash[0..16]);
-        let k0 = u64::from_le_bytes(key[0..8].try_into().unwrap());
-        let k1 = u64::from_le_bytes(key[8..16].try_into().unwrap());
-
-        // Map items to target hashes in the filter space
-        let mut target_hashes = Vec::with_capacity(items.len());
+        let k0 = u64::from_le_bytes(block_hash[0..8].try_into().unwrap());
+        let k1 = u64::from_le_bytes(block_hash[8..16].try_into().unwrap());
         let nm = self.n * self.m;
-
+        let mut target_hashes = Vec::with_capacity(items.len());
         for item in items {
             let mut hasher = SipHasher24::new_with_keys(k0, k1);
             hasher.write(item);
-            let h = hasher.finish();
-            
-            // Map the 64-bit hash to the range [0, N * M)
-            let mapped = ((h as u128) * (nm as u128)) >> 64;
+            let mapped = (u128::from(hasher.finish()) * u128::from(nm)) >> 64;
             target_hashes.push(mapped as u64);
         }
-        
-        // Sort for linear progression
         target_hashes.sort_unstable();
 
         let mut stream = BitStream::new(&self.encoded_data);
-        let mut current_val = 0u64;
-        let mut target_idx = 0;
-
-        while target_idx < target_hashes.len() {
-            // Read quotient (unary encoded)
-            let mut q = 0;
-            loop {
-                match stream.read_bit() {
-                    Some(true) => q += 1,
-                    Some(false) => break,
-                    None => return false, // Stream ended early
+        let mut current = 0u64;
+        let mut target = 0;
+        let mut matched = false;
+        for _ in 0..self.n {
+            let mut quotient = 0;
+            while stream.read_bit()? {
+                quotient += 1;
+                if quotient > (nm - current) >> self.p {
+                    return None;
                 }
             }
-            
-            // Read remainder
-            let r = stream.read_bits(self.p).unwrap_or(0);
-            
-            // Reconstruct difference and add to running value
-            let diff = (q << self.p) | r;
-            current_val += diff;
-
-            // Catch up to the current value
-            while target_idx < target_hashes.len() && target_hashes[target_idx] < current_val {
-                target_idx += 1;
+            let remainder = stream.read_bits(self.p)?;
+            current += (quotient << self.p) | remainder;
+            if current >= nm {
+                return None;
             }
 
-            // Check for match
-            if target_idx < target_hashes.len() && target_hashes[target_idx] == current_val {
-                return true;
+            while target_hashes.get(target).is_some_and(|&hash| hash < current) {
+                target += 1;
+            }
+            if target_hashes.get(target) == Some(&current) {
+                matched = true;
+                target = target_hashes.len();
             }
         }
-        
-        false
+
+        let padding = (8 - stream.bit_offset) % 8;
+        if stream.read_bits(padding)? != 0 || stream.offset != self.encoded_data.len() {
+            return None;
+        }
+        Some(matched)
     }
 }

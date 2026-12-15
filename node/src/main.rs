@@ -15,6 +15,7 @@
 mod chain;
 mod network;
 mod tui;
+mod wallet;
 
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -57,6 +58,10 @@ struct Args {
     /// Specific Bitcoin addresses to track locally (Client-Side Filtering).
     #[arg(short, long)]
     address: Vec<String>,
+
+    /// First block height to scan for wallet activity (inclusive).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    scan_from_height: u32,
 }
 
 #[tokio::main]
@@ -155,7 +160,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = event_tx.send(PeerMessage::LogInfo(initial_msg));
     
     // Spawn Manager Actor
-    let mut manager = PeerManager::new(chain_state, network.clone(), event_rx, tui_tx, tracked_scripts);
+    let manager = PeerManager::new(
+        chain_state,
+        network.clone(),
+        event_rx,
+        tui_tx,
+        tracked_scripts,
+        args.scan_from_height,
+    );
     let manager_tx = event_tx.clone();
     
     tokio::spawn(async move {

@@ -70,6 +70,24 @@ cargo test
 cargo run --release
 ```
 
+By default, tracking an address scans filters from block 1. If you know the
+address or wallet has no activity before a given block, pass its height to
+start the filter scan there. Block headers still sync as usual.
+
+```bash
+cargo run --release -- --address YOUR_BITCOIN_ADDRESS --scan-from-height 900000
+```
+
+The node saves the confirmed wallet state and the last fully processed filter
+batch to `wallet_scan.sqlite3` in the working directory. Restart from the same
+directory with the same network, addresses and starting height to resume from
+the next block. Address order and duplicates do not affect resumption.
+Changing the tracked scripts or starting height starts a separate scan.
+
+Up to 16 checkpoints per scan are retained. The node only restores a checkpoint
+whose block hash matches the local headers at that height. With no matching
+checkpoint, it starts again at the configured height.
+
 docs used: 
 https://learnmeabitcoin.com  
 https://en.bitcoin.it  
