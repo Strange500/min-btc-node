@@ -14,9 +14,7 @@ pub enum JobResult {
     HeadersFetched { headers: Vec<BlockHeader> },
     BlockFetched { block: BlockMessage },
     CFHeadersFetched { filter_hashes: Vec<[u8; 32]>, start_height: u32 },
-    CFilterFetched { block_hash: [u8; 32], filter_bytes: Vec<u8> },
     TxBroadcasted,
-    Failed(String),
 }
 
 #[derive(Debug)]
@@ -36,12 +34,12 @@ pub enum PeerMessage {
     },
     JobCompleted {
         peer_id: usize,
-        job: NetworkJob,
         result: JobResult,
     },
-    IntermediateResult {
+    FilterReceived {
         peer_id: usize,
-        result: JobResult,
+        block_hash: [u8; 32],
+        filter_bytes: Vec<u8>,
     },
     NewTransaction {
         tx: TxMessage,

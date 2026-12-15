@@ -13,6 +13,8 @@ use ratatui::{
 use std::{io, time::Duration};
 use tokio::sync::watch;
 
+use crate::wallet::Utxo;
+
 #[derive(Clone, Default)]
 pub struct TuiState {
     pub best_height: u32,
@@ -23,13 +25,6 @@ pub struct TuiState {
     pub logs: Vec<String>,
     pub txs: Vec<String>,
     pub utxos: Vec<Utxo>,
-}
-
-#[derive(Clone)]
-pub struct Utxo {
-    pub txid: [u8; 32],
-    pub index: u32,
-    pub value: u64,
 }
 
 pub async fn run_tui(mut state_rx: watch::Receiver<TuiState>) -> Result<(), io::Error> {
