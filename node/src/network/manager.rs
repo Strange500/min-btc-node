@@ -15,6 +15,7 @@ use crate::tui::TuiState;
 use crate::wallet::{ScanStore, WalletState};
 
 const FILTER_BATCH_SIZE: u32 = 1000;
+const FILTER_BATCHES_PER_PEER: usize = 3;
 
 struct FilterBatch {
     end_height: u32,
@@ -318,7 +319,10 @@ impl PeerManager {
     }
 
     fn queue_filter_batches(&mut self) {
-        while self.batches.len() < self.peer_limit
+        // Keep work queued while completed batches wait for an earlier wallet checkpoint.
+        // The worker pool still limits the number of simultaneous requests.
+        let window = self.peer_limit * FILTER_BATCHES_PER_PEER;
+        while self.batches.len() < window
             && self.next_batch_height <= self.chain_state.best_block_height
         {
             let start_height = self.next_batch_height;
@@ -513,9 +517,9 @@ impl PeerManager {
 mod tests {
     use super::*;
 
-    fn scan_manager(scan_from_height: u32, tracked_scripts: Vec<Vec<u8>>, peers: usize) -> PeerManager {
+    fn scan_manager(best_height: u32, scan_from_height: u32, tracked_scripts: Vec<Vec<u8>>, peers: usize) -> PeerManager {
         let mut chain = ChainState::new();
-        chain.best_block_height = 1002;
+        chain.best_block_height = best_height;
         chain.block_hashes = (1..=chain.best_block_height)
             .map(|height| {
                 let mut hash = [0; 32];
@@ -530,23 +534,60 @@ mod tests {
 
     #[test]
     fn scan_skips_empty_scripts_and_heights_past_the_tip() {
-        for mut manager in [scan_manager(1, vec![], 3), scan_manager(1003, vec![vec![0x51]], 3)] {
+        for mut manager in [scan_manager(1002, 1, vec![], 3), scan_manager(1002, 1003, vec![vec![0x51]], 3)] {
             manager.start_filter_scan(Path::new(":memory:"));
             assert!(manager.job_queue.is_empty());
         }
     }
 
     #[test]
-    fn scan_respects_the_configured_peer_limit() {
-        let mut manager = scan_manager(1, vec![vec![0x51]], 1);
+    fn idle_peer_can_scan_ahead_within_the_window() {
+        let mut manager = scan_manager(7000, 1, vec![vec![0x51]], 2);
         manager.start_filter_scan(Path::new(":memory:"));
-        assert_eq!(manager.job_queue.len(), 1);
-        assert_eq!(manager.batches.len(), 1);
+        assert_eq!(manager.batches.len(), 6);
+
+        let mut workers = Vec::new();
+        for peer_id in 0..2 {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            manager.register_worker(peer_id, tx);
+            manager.peer_services.insert(peer_id, primitives::network::NODE_COMPACT_FILTERS);
+            manager.mark_idle(peer_id);
+            workers.push(rx);
+        }
+        manager.assign_jobs();
+        assert!(matches!(workers[0].try_recv(), Ok(WorkerCommand::ExecuteJob(
+            NetworkJob::FetchCFilters { start_height: 1, .. }
+        ))));
+
+        let hashes = manager.chain_state.block_hashes.clone();
+        for start_height in (1001..=5001).step_by(1000) {
+            assert!(matches!(workers[1].try_recv(), Ok(WorkerCommand::ExecuteJob(
+                NetworkJob::FetchCFilters { start_height: start, .. }
+            )) if start == start_height));
+            let offset = start_height as usize - 1;
+            for hash in &hashes[offset..offset + 1000] {
+                manager.receive_filter(1, *hash, &[0]);
+            }
+            manager.assign_jobs();
+        }
+
+        assert_eq!(manager.tui_state.scanned_through, None);
+        assert_eq!(manager.batches.len(), 6);
+        assert!(workers[1].try_recv().is_err());
+
+        for hash in &hashes[..1000] {
+            manager.receive_filter(0, *hash, &[0]);
+        }
+        manager.assign_jobs();
+        assert_eq!(manager.tui_state.scanned_through, Some(6000));
+        assert!(matches!(workers[1].try_recv(), Ok(WorkerCommand::ExecuteJob(
+            NetworkJob::FetchCFilters { start_height: 6001, .. }
+        ))));
     }
 
     #[test]
     fn scan_checkpoints_only_consecutive_complete_batches() {
-        let mut manager = scan_manager(2, vec![vec![0x51]], 3);
+        let mut manager = scan_manager(1002, 2, vec![vec![0x51]], 3);
         manager.start_filter_scan(Path::new(":memory:"));
         let hashes = manager.chain_state.block_hashes.clone();
         for (peer, first_height, last_height) in [(0, 2, 1001), (1, 1002, 1002)] {

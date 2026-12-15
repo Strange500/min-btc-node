@@ -97,6 +97,9 @@ wallet scan is complete.
 Use `--peers 6` to allow up to six peer connections and six filter batches in
 parallel. The default is three and the supported range is 1–16. Actual filter
 concurrency depends on how many connected peers support compact filters.
+The scan keeps up to three batches per configured peer in its window so idle
+peers can keep downloading while earlier batches finish. Wallet updates and
+checkpoints still follow block height order.
 
 Existing SQLite checkpoints retain their balance and transaction identifiers.
 The displayed amounts and dates are available for payments processed by this
