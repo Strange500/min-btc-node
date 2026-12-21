@@ -329,8 +329,8 @@ impl Dashboard {
                 "Tab Source  0-9 Index  Retour arrière  ↑↓ Défiler  C Copier  Échap",
             ),
             View::Watch => lang.text(
-                "Tab Field  Enter Save  F5 Ports  F6 Select  F7 Pico  Esc Back",
-                "Tab Champ  Entrée Sauver  F5 Ports  F6 Choisir  F7 Pico  Échap",
+                "F7 Pico PgUp/Dn Scroll  Tab Field  Enter Save  F5 Ports  F6 Select  Esc Back",
+                "F7 Pico PgPr/Sv Défiler  Tab Champ  Entrée Sauver  F5 Ports  F6 Choisir  Échap",
             ),
             View::History if wide => lang.text(
                 "↑↓ Browse   Enter Details   A Watch   R Receive   N Network   Q Quit",

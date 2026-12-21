@@ -164,8 +164,8 @@ impl ReceiveForm {
         let mut lines = Vec::new();
         match state.network_kind {
             Some(primitives::network::Network::Regtest) => {
-                lines.push(Line::from(styled(lang.text("Regtest host address is bcrt1; current Pico firmware displays tb1, so full addresses cannot be verified against it.", "L'adresse hôte regtest est bcrt1 ; le Pico actuel affiche tb1 : la comparaison complète est impossible."), GOLD)));
-                lines.push(Line::from(styled(lang.text("Full verification requires Pico firmware with a regtest bcrt1 mode, unavailable on current firmware.", "La vérification complète exige un mode bcrt1 regtest, absent du micrologiciel Pico actuel."), GOLD)));
+                lines.push(Line::from(styled(lang.text("Pico firmware without regtest mode shows tb1, not bcrt1.", "Sans mode regtest, le Pico affiche tb1 et non bcrt1."), GOLD)));
+                lines.push(Line::from(styled(lang.text("Before use, match the full bcrt1 address and index on your unlocked Pico.", "Avant utilisation, comparez l'adresse bcrt1 complète et l'index sur votre Pico déverrouillé."), GOLD)));
             }
             Some(primitives::network::Network::Signet) => {
                 lines.push(Line::from(styled(lang.text("Verify the full address and index on your unlocked Pico before use.", "Vérifiez l'adresse entière et l'index sur votre Pico déverrouillé avant utilisation."), GOLD)));
@@ -380,7 +380,7 @@ mod tests {
         use ratatui::{Terminal, backend::TestBackend};
         for (network, expected) in [
             (Network::Signet, "Pico cannot attest the chain"),
-            (Network::Regtest, "current Pico firmware displays tb1"),
+            (Network::Regtest, "Pico firmware without regtest mode"),
         ] {
             let state = TuiState {
                 network_kind: Some(network),
@@ -397,8 +397,7 @@ mod tests {
                 .collect();
             assert!(text.contains(expected), "{text}");
             if network == Network::Regtest {
-                assert!(text.contains("regtest bcrt1 mode"));
-                assert!(!text.contains("Verify the full address and index"));
+                assert!(text.contains("match the full bcrt1 address and index"));
             }
         }
     }
