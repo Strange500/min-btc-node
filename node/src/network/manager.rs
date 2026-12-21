@@ -88,6 +88,7 @@ impl PeerManager {
     ) -> Self {
         let tui_state = TuiState {
             language,
+            network_kind: Some(network),
             network: match network {
                 Network::Mainnet => "Mainnet",
                 Network::Testnet4 => "Testnet4",

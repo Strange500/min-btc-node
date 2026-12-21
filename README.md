@@ -63,6 +63,28 @@ The dashboard reports payments first seen after startup when their blocks
 have been checked and applied. It also rings the terminal bell if enabled in
 your terminal. Pass `--no-bell` for visual notifications only.
 
+## Watch a Pico Ledger on testnet4
+
+Run the node in a separate working directory for testnet4:
+
+```bash
+nix run /path/to/min-btc-node -- --network testnet4
+```
+
+Connect an unlocked Pico Ledger with a USB data cable and leave it on its home
+screen. Press **A** to open the watch list. Use **F5** to list serial ports,
+**F6** to cycle through them, or enter the protocol port path in the USB field.
+The Pico exposes two serial interfaces, and their names can vary. Enter an
+optional name and starting block, then press **F7**. The node checks the selected
+port before requesting the descriptor. Approve the privacy prompt on the Pico,
+or press **Esc** to cancel. The imported descriptor covers receive and change
+addresses; compare a receive address with the Pico's screen before using it.
+
+Testnet4, testnet3 and signet share testnet address and extended-key encodings.
+The descriptor itself does not identify a chain. Select testnet4 explicitly
+and keep network data in separate working directories. The descriptor contains
+no private keys, but reveals the wallet's addresses and transaction history.
+
 ## Follow real payments on mainnet
 
 Follow this public address to see how a receipt and a spend with change affect
@@ -103,8 +125,8 @@ flowchart LR
   Header sync still runs on a fresh setup.
 - **Peers.** `--peers` accepts 1–16 and defaults to 3. Connected peers that
   serve compact filters can download batches in parallel. The scan can keep up
-  to three batches per configured peer in its window. On mainnet and signet,
-  filter batches require matching commitments from two distinct peer IPs.
+  to three batches per configured peer in its window. On mainnet, testnet4 and
+  signet, filter batches require matching commitments from two distinct peer IPs.
   Regtest uses the local Bitcoin Core peer. Run it with
   `-blockfilterindex=1 -peerblockfilters=1`.
 - **Resume.** The node stores block headers in `headers.dat` and keeps up to
@@ -112,7 +134,7 @@ flowchart LR
   chain reorganization, it restores the latest compatible checkpoint and
   scans forward on the higher-work branch. The first run after upgrading
   rechecks wallets saved before filter verification was introduced. Use
-  separate working directories for mainnet, signet and regtest.
+  separate working directories for mainnet, testnet4, signet and regtest.
 - **Validation.** The node checks header linkage, difficulty and proof of
   work, compares compact-filter commitments and checks the transaction Merkle
   root of matching blocks. This is a light client with a peer quorum for

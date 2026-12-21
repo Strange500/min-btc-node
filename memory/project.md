@@ -6,4 +6,4 @@ min-btc-node is a Rust terminal watch-only Bitcoin light client. The [README](..
 - [primitives](../primitives): Bitcoin protocol primitives, including [network parameters](../primitives/src/network.rs).
 - [CI](../.github/workflows/rust.yml): Cargo build and tests.
 
-The repository is separate from Pico Ledger, whose existing USB descriptor export may be reused for a future integration.
+The repository is separate from Pico Ledger. The node imports its approved public descriptor over USB using [pico_usb.rs](../node/src/pico_usb.rs).

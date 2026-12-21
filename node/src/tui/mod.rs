@@ -48,6 +48,7 @@ pub struct PaymentNotice {
 pub struct TuiState {
     pub language: Language,
     pub network: &'static str,
+    pub network_kind: Option<primitives::network::Network>,
     pub best_height: u32,
     pub target_height: u32,
     pub tracking: bool,
@@ -198,7 +199,7 @@ impl Dashboard {
         sender: &UnboundedSender<PeerMessage>,
     ) -> bool {
         if self.view == View::Watch && key != KeyCode::Esc {
-            self.watch_form.key(key, sender, state.network);
+            self.watch_form.key(key, sender, state.network_kind);
             return true;
         }
         match key {

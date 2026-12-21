@@ -1,5 +1,5 @@
 # Decisions and open work
 
 - The existing client watches addresses and public descriptors. It is a light client rather than a fully validating node; see [README: How a scan works](../README.md#how-a-scan-works).
-- The user wants Bitcoin testnet support and direct USB watch-only integration with Pico Ledger. The intended testnet variant is not yet specified. The Pico can export an approved public account descriptor; end-to-end compatibility has not yet been verified.
-- Whether to reuse the Pico Ledger CLI transport or extract shared code into a crate remains open. Signing integration is not part of the current watch-only request.
+- The Pico watch-only integration targets testnet4, as testnet4 replaces the older testnet3 and matches the Pico's testnet address and key encodings. The encodings do not identify a particular test chain. See the [Pico workflow](../README.md#watch-a-pico-ledger-on-testnet4).
+- Direct USB import requests the Pico's approved public account descriptor. The node scans receive and change branches without receiving private keys. USB transport is implemented in [pico_usb.rs](../node/src/pico_usb.rs); signing is outside this integration.

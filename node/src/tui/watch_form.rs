@@ -56,7 +56,12 @@ impl WatchForm {
         self.error = false;
     }
 
-    pub fn key(&mut self, key: KeyCode, sender: &UnboundedSender<PeerMessage>, network: &str) {
+    pub fn key(
+        &mut self,
+        key: KeyCode,
+        sender: &UnboundedSender<PeerMessage>,
+        network: Option<primitives::network::Network>,
+    ) {
         match key {
             KeyCode::F(5) if self.pending.is_none() => {
                 let (tx, rx) = mpsc::channel();
@@ -79,7 +84,7 @@ impl WatchForm {
                 } else {
                     self.fields[2].trim().parse::<u32>().ok().filter(|&n| n > 0)
                 };
-                if network != "Testnet4" {
+                if network != Some(primitives::network::Network::Testnet4) {
                     self.usb_message = Some((
                         "Select Testnet4 before importing from Pico",
                         "Sélectionne Testnet4 avant l’import Pico",
@@ -349,7 +354,11 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut form = WatchForm::default();
         form.fields[3] = "/dev/example".into();
-        form.key(KeyCode::F(7), &sender, "Signet");
+        form.key(
+            KeyCode::F(7),
+            &sender,
+            Some(primitives::network::Network::Signet),
+        );
         assert!(form.pending.is_none());
         assert!(form.usb_message.is_some());
         assert!(receiver.try_recv().is_err());
