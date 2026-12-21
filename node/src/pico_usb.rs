@@ -51,6 +51,7 @@ pub fn ports() -> Result<Vec<String>, PicoUsbError> {
 
 /// Block while waiting for physical approval, up to 300 seconds.
 pub fn export_descriptor(port: &str, cancelled: &AtomicBool) -> Result<String, PicoUsbError> {
+    check_cancelled(cancelled)?;
     let mut port = serialport::new(port, 115_200)
         .timeout(Duration::from_millis(200))
         .open()
@@ -66,6 +67,7 @@ fn exchange(
     port: &mut (impl Read + Write + ?Sized),
     cancelled: &AtomicBool,
 ) -> Result<String, PicoUsbError> {
+    check_cancelled(cancelled)?;
     let ping = [b'P', b'I', b'C', b'O', 1, 1, 1, 0, 0, 0, 0, 0];
     port.write_all(&ping).map_err(|_| PicoUsbError::Io)?;
     port.flush().map_err(|_| PicoUsbError::Io)?;
@@ -76,12 +78,21 @@ fn exchange(
             PicoUsbError::WrongPort
         }
     })?;
+    check_cancelled(cancelled)?;
     let request = [b'P', b'I', b'C', b'O', 1, 3, 1, 0, 0, 0, 0, 0];
     port.write_all(&request).map_err(|_| PicoUsbError::Io)?;
     port.flush().map_err(|_| PicoUsbError::Io)?;
     let descriptor = read_response(port, APPROVAL_WAIT, FRAME_WAIT, cancelled, 0x83)?;
     validate_descriptor(&descriptor)?;
     Ok(descriptor)
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<(), PicoUsbError> {
+    if cancelled.load(Ordering::Relaxed) {
+        Err(PicoUsbError::Cancelled)
+    } else {
+        Ok(())
+    }
 }
 
 fn read_response(
@@ -331,6 +342,56 @@ mod tests {
                 0x81
             ),
             Err(PicoUsbError::InvalidResponse)
+        );
+    }
+    #[test]
+    fn cancel_during_pong_does_not_send_export() {
+        struct Port<'a> {
+            response: Cursor<Vec<u8>>,
+            written: Vec<u8>,
+            cancelled: &'a AtomicBool,
+        }
+        impl Read for Port<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.response.read(buf)?;
+                if self.response.position() == HEADER_LEN as u64 {
+                    self.cancelled.store(true, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        impl Write for Port<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let cancelled = AtomicBool::new(false);
+        let mut port = Port {
+            response: Cursor::new(response(0x81, 1, b"")),
+            written: Vec::new(),
+            cancelled: &cancelled,
+        };
+        assert_eq!(
+            exchange(&mut port, &cancelled),
+            Err(PicoUsbError::Cancelled)
+        );
+        assert_eq!(
+            port.written,
+            [b'P', b'I', b'C', b'O', 1, 1, 1, 0, 0, 0, 0, 0]
+        );
+        port.written.clear();
+        assert_eq!(
+            exchange(&mut port, &cancelled),
+            Err(PicoUsbError::Cancelled)
+        );
+        assert!(port.written.is_empty());
+        assert_eq!(
+            export_descriptor("unused", &cancelled),
+            Err(PicoUsbError::Cancelled)
         );
     }
 }
