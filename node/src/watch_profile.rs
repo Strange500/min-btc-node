@@ -340,6 +340,41 @@ mod tests {
     }
 
     #[test]
+    fn testnet4_watch_profile_is_isolated_from_other_networks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wallet.sqlite3");
+        let key = Xpriv::new_master(NetworkKind::Test, &[31; 32]).unwrap();
+        let xpub = Xpub::from_priv(&Secp256k1::new(), &key);
+        let descriptor = format!("wpkh({xpub}/<0;1>/*)");
+
+        for (network, label, height) in [
+            (Network::Testnet4, "testnet4", 100),
+            (Network::Signet, "signet", 200),
+            (Network::Regtest, "regtest", 300),
+        ] {
+            let mut profile = WatchProfile::default();
+            profile.add(WatchRequest {
+                source: descriptor.clone(),
+                label: label.into(),
+                start_height: Some(height),
+            }, network).unwrap();
+            profile.save(&path, network).unwrap();
+        }
+
+        for (network, label, height) in [
+            (Network::Testnet4, "testnet4", 100),
+            (Network::Signet, "signet", 200),
+            (Network::Regtest, "regtest", 300),
+        ] {
+            let restored = WatchProfile::load(&path, network).unwrap();
+            assert_eq!(restored.labels(crate::language::Language::En), [label]);
+            assert_eq!(restored.start_height(), Some(height));
+            assert_eq!(restored.scripts(network).unwrap().scripts.len(), 40);
+        }
+        assert!(WatchProfile::load(&path, Network::Mainnet).unwrap().entries.is_empty());
+    }
+
+    #[test]
     fn extends_only_the_descriptor_branch_used_at_the_gap_boundary() {
         let key = Xpriv::new_master(NetworkKind::Test, &[29; 32]).unwrap();
         let xpub = Xpub::from_priv(&Secp256k1::new(), &key);
