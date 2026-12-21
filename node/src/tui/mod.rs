@@ -198,12 +198,17 @@ impl Dashboard {
         sender: &UnboundedSender<PeerMessage>,
     ) -> bool {
         if self.view == View::Watch && key != KeyCode::Esc {
-            self.watch_form.key(key, sender);
+            self.watch_form.key(key, sender, state.network);
             return true;
         }
         match key {
             KeyCode::Char('q' | 'Q') => return false,
-            KeyCode::Esc => self.view = View::History,
+            KeyCode::Esc => {
+                if self.view == View::Watch {
+                    self.watch_form.cancel();
+                }
+                self.view = View::History;
+            }
             KeyCode::Char('a' | 'A') => self.view = View::Watch,
             KeyCode::Char('n' | 'N') => {
                 self.view = if self.view == View::Network {
@@ -302,8 +307,8 @@ impl Dashboard {
         }
         let shortcuts = match self.view {
             View::Watch => lang.text(
-                "Tab Field   Enter Save   Esc Back",
-                "Tab Champ   Entrée Enregistrer   Échap",
+                "Tab Field  Enter Save  F5 Ports  F6 Select  F7 Pico  Esc Back",
+                "Tab Champ  Entrée Sauver  F5 Ports  F6 Choisir  F7 Pico  Échap",
             ),
             View::History if wide => lang.text(
                 "↑↓ Browse   Enter Details   A Watch   N Network   Q Quit",
@@ -849,6 +854,9 @@ pub async fn run_tui(
         let mut state = state_rx.borrow_and_update().clone();
         let mut redraw = true;
         loop {
+            if dashboard.watch_form.poll(&sender) {
+                redraw = true;
+            }
             if state_rx.has_changed().unwrap_or(false) {
                 state = state_rx.borrow_and_update().clone();
                 if matches!(&dashboard.view, View::Transaction(activity) if !state.activity.contains(activity))

@@ -15,6 +15,7 @@
 mod chain;
 mod language;
 mod network;
+mod pico_usb;
 mod tui;
 mod wallet;
 mod watch_profile;
