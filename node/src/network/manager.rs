@@ -90,6 +90,7 @@ impl PeerManager {
             language,
             network: match network {
                 Network::Mainnet => "Mainnet",
+                Network::Testnet4 => "Testnet4",
                 Network::Signet => "Signet",
                 Network::Regtest => "Regtest",
             },
@@ -1106,6 +1107,13 @@ mod tests {
                 };
             }
         }
+    }
+
+    #[test]
+    fn testnet4_requires_two_filter_peers() {
+        let mut manager = scan_manager(1, 1, vec![vec![0x51]], 3);
+        manager.network = Network::Testnet4;
+        assert_eq!(manager.filter_quorum(), 2);
     }
 
     #[test]

@@ -21,6 +21,7 @@ const HEADER_SIZE: u64 = 80;
 
 pub struct ChainState {
     path: PathBuf,
+    network: Network,
     params: Params,
     genesis: Header,
     headers: Vec<Header>,
@@ -49,6 +50,7 @@ impl ChainState {
         let genesis = genesis_block(&params).header;
         Self {
             path: path.into(),
+            network,
             params,
             genesis,
             headers: Vec::new(),
@@ -259,24 +261,7 @@ impl ChainState {
                 "block headers are not connected to the selected network",
             ));
         }
-        let interval = self.params.difficulty_adjustment_interval() as usize;
-        let mut target = prev.bits;
-        if height.is_multiple_of(interval) {
-            let first = at(height - interval);
-            let elapsed = u64::from(prev.time.saturating_sub(first.time));
-            target = CompactTarget::from_next_work_required(prev.bits, elapsed, &self.params);
-        } else if self.params.allow_min_difficulty_blocks {
-            let min = self.params.max_attainable_target.to_compact_lossy();
-            if u64::from(header.time) > u64::from(prev.time) + 2 * self.params.pow_target_spacing {
-                target = min;
-            } else {
-                let mut ancestor = height - 1;
-                while !ancestor.is_multiple_of(interval) && at(ancestor).bits == min {
-                    ancestor -= 1;
-                }
-                target = at(ancestor).bits;
-            }
-        }
+        let target = self.expected_target(header.time, height, &at)?;
         if header.bits != target || header.validate_pow(target.into()).is_err() {
             return Err(invalid("invalid block header proof of work or difficulty"));
         }
@@ -290,6 +275,39 @@ impl ChainState {
             return Err(invalid("block header is older than its median past time"));
         }
         Ok(())
+    }
+
+    // The ancestor lookup must refer to the branch being validated, including on reorgs.
+    fn expected_target(
+        &self,
+        time: u32,
+        height: usize,
+        at: &impl Fn(usize) -> Header,
+    ) -> io::Result<CompactTarget> {
+        let prev = at(height - 1);
+        let interval = self.params.difficulty_adjustment_interval() as usize;
+        if height.is_multiple_of(interval) {
+            if self.network == Network::Testnet4 && u64::from(time) + 600 < u64::from(prev.time) {
+                return Err(invalid("testnet4 adjustment boundary timestamp is too early"));
+            }
+            let first = at(height - interval);
+            let elapsed = u64::from(prev.time.saturating_sub(first.time));
+            let base = if self.network == Network::Testnet4 { first.bits } else { prev.bits };
+            Ok(CompactTarget::from_next_work_required(base, elapsed, &self.params))
+        } else if self.params.allow_min_difficulty_blocks {
+            let min = self.params.max_attainable_target.to_compact_lossy();
+            if u64::from(time) > u64::from(prev.time) + 2 * self.params.pow_target_spacing {
+                Ok(min)
+            } else {
+                let mut ancestor = height - 1;
+                while !ancestor.is_multiple_of(interval) && at(ancestor).bits == min {
+                    ancestor -= 1;
+                }
+                Ok(at(ancestor).bits)
+            }
+        } else {
+            Ok(prev.bits)
+        }
     }
 }
 
@@ -343,6 +361,55 @@ mod tests {
             .iter()
             .map(|header| BlockHeader::read_from_disk(&mut serialize(header).as_slice()).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn testnet4_difficulty_exceptions_and_boundary() {
+        let chain = ChainState::new(Network::Testnet4, "unused");
+        let min = CompactTarget::from_consensus(0x1d00ffff);
+        let hard = CompactTarget::from_consensus(0x1c0ffff0);
+        let mut headers = vec![chain.genesis; 2016];
+        headers[0].bits = hard;
+        headers[0].time = 1_000_000;
+        headers[2013].bits = hard;
+        headers[2014].bits = min;
+        headers[2015].bits = min;
+        headers[2015].time = 2_209_600;
+        let lookup = |height| headers[height];
+        assert_eq!(chain.expected_target(headers[2014].time + 1200, 2015, &lookup).unwrap(), hard);
+        assert_eq!(chain.expected_target(headers[2014].time + 1201, 2015, &lookup).unwrap(), min);
+        let expected = CompactTarget::from_next_work_required(hard, 1_209_600, &chain.params);
+        assert_eq!(chain.expected_target(headers[2015].time + 1201, 2016, &lookup).unwrap(), expected);
+        assert!(chain.expected_target(headers[2015].time - 600, 2016, &lookup).is_ok());
+        assert!(chain.expected_target(headers[2015].time - 601, 2016, &lookup).is_err());
+    }
+
+    // Testnet4 block headers 0, 2015 and 2016, independently obtainable from
+    // https://mempool.space/testnet4/api/block-height/{height} and /block/{hash}/header.
+    #[test]
+    fn testnet4_first_retarget_matches_chain() {
+        let chain = ChainState::new(Network::Testnet4, "unused");
+        let mut last = chain.genesis;
+        last.time = 0x6639461c;
+        last.bits = CompactTarget::from_consensus(0x1d00ffff);
+        let at = |height| if height == 0 { chain.genesis } else { last };
+        assert_eq!(chain.expected_target(0x66394629, 2016, &at).unwrap(), CompactTarget::from_consensus(0x1c3fffc0));
+        let mut first = chain.genesis;
+        first.time = 1_793_926_558;
+        first.bits = CompactTarget::from_consensus(419_719_919);
+        last.time = 1_794_655_488;
+        let at = |height| if height == 159_264 { first } else { last };
+        assert_eq!(chain.expected_target(1_794_654_888, 161_280, &at).unwrap(), CompactTarget::from_consensus(419_604_870));
+    }
+
+    #[test]
+    fn network_genesis_matches_rust_bitcoin() {
+        for network in [Network::Mainnet, Network::Testnet4, Network::Signet, Network::Regtest] {
+            let chain = ChainState::new(network, "unused");
+            assert_eq!(network.genesis_hash(), chain.genesis.block_hash().to_byte_array());
+        }
+        assert_eq!(Network::Testnet4.magic(), [0x1c, 0x16, 0x3f, 0x28]);
+        assert_eq!(Network::Testnet4.default_port(), 48333);
     }
 
     #[test]

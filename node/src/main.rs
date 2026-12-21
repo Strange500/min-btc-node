@@ -39,6 +39,7 @@ use crate::watch_profile::{WatchProfile, WatchRequest};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliNetwork {
     Mainnet,
+    Testnet4,
     Signet,
     Regtest,
 }
@@ -47,6 +48,7 @@ impl Into<Network> for CliNetwork {
     fn into(self) -> Network {
         match self {
             CliNetwork::Mainnet => Network::Mainnet,
+            CliNetwork::Testnet4 => Network::Testnet4,
             CliNetwork::Signet => Network::Signet,
             CliNetwork::Regtest => Network::Regtest,
         }
@@ -57,7 +59,7 @@ impl Into<Network> for CliNetwork {
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Interactive Bitcoin SPV wallet", long_about = None)]
 struct Args {
-    /// The Bitcoin network to join (mainnet, signet, regtest).
+    /// The Bitcoin network to join (mainnet, testnet4, signet, regtest).
     #[arg(short, long, default_value = "mainnet")]
     network: CliNetwork,
 

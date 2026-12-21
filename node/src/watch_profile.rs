@@ -293,6 +293,7 @@ fn xpub_descriptor(source: &str) -> Result<Option<String>, WatchError> {
 pub fn bitcoin_network(network: Network) -> BitcoinNetwork {
     match network {
         Network::Mainnet => BitcoinNetwork::Bitcoin,
+        Network::Testnet4 => BitcoinNetwork::Testnet4,
         Network::Signet => BitcoinNetwork::Signet,
         Network::Regtest => BitcoinNetwork::Regtest,
     }

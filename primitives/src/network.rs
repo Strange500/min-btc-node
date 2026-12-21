@@ -10,6 +10,7 @@ pub const NODE_COMPACT_FILTERS: u64 = 1 << 6;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Network {
     Mainnet,
+    Testnet4,
     Signet,
     Regtest,
 }
@@ -18,6 +19,7 @@ impl Network {
     pub fn magic(self) -> [u8; 4] {
         match self {
             Network::Mainnet => [0xF9, 0xBE, 0xB4, 0xD9],
+            Network::Testnet4 => [0x1c, 0x16, 0x3f, 0x28],
             Network::Signet => [0x0A, 0x03, 0xCF, 0x40],
             Network::Regtest => [0xFA, 0xBF, 0xB5, 0xDA],
         }
@@ -30,6 +32,12 @@ impl Network {
                 0xc1, 0xa6, 0xa2, 0x46, 0xae, 0x63, 0xf7, 0x4f,
                 0x93, 0x1e, 0x83, 0x65, 0xe1, 0x5a, 0x08, 0x9c,
                 0x68, 0xd6, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+            Network::Testnet4 => [
+                0x43, 0xf0, 0x8b, 0xda, 0xb0, 0x50, 0xe3, 0x5b,
+                0x56, 0x7c, 0x86, 0x4b, 0x91, 0xf4, 0x7f, 0x50,
+                0xae, 0x72, 0x5a, 0xe2, 0xde, 0x53, 0xbc, 0xfb,
+                0xba, 0xf2, 0x84, 0xda, 0x00, 0x00, 0x00, 0x00,
             ],
             Network::Signet => [
                 0xf6, 0x1e, 0xee, 0x3b, 0x63, 0xa3, 0x80, 0xa4, 
@@ -49,6 +57,7 @@ impl Network {
     pub fn default_port(self) -> u16 {
         match self {
             Network::Mainnet => 8333,
+            Network::Testnet4 => 48333,
             Network::Signet => 38333,
             Network::Regtest => 18444,
         }
@@ -63,6 +72,10 @@ impl Network {
                 "x49.seed.bitcoinstats.com",
                 "seed.bitcoin.jonasschnelli.ch",
                 "seed.btc.petertodd.org",
+            ],
+            Network::Testnet4 => &[
+                "seed.testnet4.bitcoin.sprovoost.nl",
+                "seed.testnet4.wiz.biz",
             ],
             Network::Signet => &[
                 "seed.signet.bitcoin.sprovoost.nl",
