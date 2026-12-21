@@ -18,7 +18,7 @@ pub struct WatchRequest {
     pub start_height: Option<u32>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct WatchEntry {
     label: String,
     source: String,
@@ -28,11 +28,20 @@ struct WatchEntry {
     limits: Vec<u32>,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchProfile {
     entries: Vec<WatchEntry>,
 }
 
+/// A receive-capable source and its exclusive, already tracked index limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiveSource {
+    pub entry_index: usize,
+    pub label: String,
+    pub limit: u32,
+    /// An originless account key requires the user to verify its derivation.
+    pub assumed_account: bool,
+}
 pub struct WatchScripts {
     pub scripts: Vec<Vec<u8>>,
     // A script can belong to more than one descriptor branch.
@@ -146,6 +155,41 @@ impl WatchProfile {
         Ok(true)
     }
 
+    pub fn receive_sources(&self, network: Network) -> Vec<ReceiveSource> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(entry_index, entry)| {
+                let (_, assumed_account) = receive_branch(entry, network).ok()?;
+                Some(ReceiveSource {
+                    entry_index,
+                    label: entry.label.clone(),
+                    limit: entry.limits[0],
+                    assumed_account,
+                })
+            })
+            .collect()
+    }
+
+    pub fn receive_address(
+        &self,
+        network: Network,
+        entry_index: usize,
+        index: u32,
+    ) -> Result<Address, WatchError> {
+        let entry = self
+            .entries
+            .get(entry_index)
+            .ok_or("unknown watch source")?;
+        let (branch, _) = receive_branch(entry, network)?;
+        if index >= entry.limits[0] {
+            return Err("receive index is outside tracked lookahead".into());
+        }
+        Ok(branch
+            .at_derivation_index(index)?
+            .address(bitcoin_network(network))?)
+    }
+
     pub fn scripts(&self, network: Network) -> Result<WatchScripts, WatchError> {
         let mut positions = BTreeMap::<_, Vec<_>>::new();
         for (entry_index, entry) in self.entries.iter().enumerate() {
@@ -213,6 +257,54 @@ impl WatchProfile {
     }
 }
 
+/// Accept only the Pico BIP84 account multipath or an originless account key.
+/// The exact multipath order is required so branch zero is explicitly receive.
+fn receive_branch(
+    entry: &WatchEntry,
+    network: Network,
+) -> Result<(Descriptor<DescriptorPublicKey>, bool), WatchError> {
+    if network != Network::Testnet4 || !entry.descriptor {
+        return Err("receive requires a testnet4 account descriptor".into());
+    }
+    let descriptor = parse_descriptor(&entry.source, network)?;
+    let canonical = descriptor.to_string();
+    let body = canonical.split('#').next().unwrap_or_default();
+    let key = body
+        .strip_prefix("wpkh(")
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| s.strip_suffix("/<0;1>/*"))
+        .ok_or("unsupported receive descriptor")?;
+    let (key, assumed_account) = if let Some(origin) = key.strip_prefix('[') {
+        let (origin, key) = origin.split_once(']').ok_or("invalid account origin")?;
+        let mut parts = origin.split('/');
+        let fingerprint = parts.next().unwrap_or_default();
+        let path: Vec<_> = parts.collect();
+        if fingerprint.len() != 8
+            || !fingerprint.bytes().all(|c| c.is_ascii_hexdigit())
+            || (path != ["84h", "1h", "0h"] && path != ["84'", "1'", "0'"])
+        {
+            return Err("unsupported account origin".into());
+        }
+        (key, false)
+    } else {
+        (key, true)
+    };
+    let xpub = Xpub::from_str(key).map_err(|_| "invalid account key")?;
+    if xpub.network != bitcoin::NetworkKind::Test {
+        return Err("account key is not for testnet".into());
+    }
+    let mut branches = descriptor.into_single_descriptors()?;
+    if branches.len() != 2
+        || entry.limits.len() != 2
+        || entry
+            .limits
+            .iter()
+            .any(|&limit| limit == 0 || limit > MAX_DESCRIPTOR_INDEX)
+    {
+        return Err("invalid descriptor lookahead".into());
+    }
+    Ok((branches.remove(0), assumed_account))
+}
 fn address_from_uri(source: &str) -> Result<&str, WatchError> {
     let Some((scheme, target)) = source.split_once(':') else {
         return Ok(source);
@@ -309,6 +401,132 @@ mod tests {
     };
     use primitives::messages::{BlockHeader, BlockMessage, TxMessage};
 
+    // Public test fixture: SLIP-0014, Bitcoin Testnet SegWit / BIP84.
+    const ACCOUNT: &str = "tpubDCZB6sR48s4T5Cr8qHUYSZEFCQMMHRg8AoVKVmvcAP5bRw7ArDKeoNwKAJujV3xCPkBvXH5ejSgbgyN6kREmF7sMd41NdbuHa8n1DZNxSMg";
+
+    fn profile_with(source: String) -> WatchProfile {
+        let mut profile = WatchProfile::default();
+        profile
+            .add(
+                WatchRequest {
+                    label: "Pico".into(),
+                    source,
+                    start_height: None,
+                },
+                Network::Testnet4,
+            )
+            .unwrap();
+        profile
+    }
+
+    #[test]
+    fn receive_vector_bounds_and_scanned_scripts() {
+        let descriptor = format!("wpkh([5c9e228d/84h/1h/0h]{ACCOUNT}/<0;1>/*)");
+        let mut profile = profile_with(descriptor);
+        let sources = profile.receive_sources(Network::Testnet4);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].limit, 20);
+        assert!(!sources[0].assumed_account);
+        assert_eq!(
+            profile
+                .receive_address(Network::Testnet4, 0, 0)
+                .unwrap()
+                .to_string(),
+            "tb1qkvwu9g3k2pdxewfqr7syz89r3gj557l3uuf9r9"
+        );
+        assert_eq!(
+            profile
+                .receive_address(Network::Testnet4, 0, 1)
+                .unwrap()
+                .to_string(),
+            "tb1qldlynaqp0hy4zc2aag3pkenzvxy65saesxw3wd"
+        );
+        let watch = profile.scripts(Network::Testnet4).unwrap();
+        for index in 0..20 {
+            let script = profile
+                .receive_address(Network::Testnet4, 0, index)
+                .unwrap()
+                .script_pubkey()
+                .into_bytes();
+            assert!(watch.positions[&script].contains(&(0, 0, index)));
+        }
+        assert!(profile.receive_address(Network::Testnet4, 0, 20).is_err());
+        assert!(
+            profile
+                .receive_address(Network::Testnet4, 0, u32::MAX)
+                .is_err()
+        );
+        assert!(profile.receive_address(Network::Signet, 0, 0).is_err());
+        assert!(profile.receive_address(Network::Testnet4, 1, 0).is_err());
+        let script = profile
+            .receive_address(Network::Testnet4, 0, 19)
+            .unwrap()
+            .script_pubkey()
+            .into_bytes();
+        let mut tx = vec![1, 0, 0, 0, 1];
+        tx.extend([0; 36]);
+        tx.extend([0, 0xff, 0xff, 0xff, 0xff, 1]);
+        tx.extend(50_000u64.to_le_bytes());
+        tx.push(script.len() as u8);
+        tx.extend(script);
+        tx.extend([0; 4]);
+        let block = BlockMessage {
+            header: BlockHeader::read_from_disk(&mut [0u8; 80].as_slice()).unwrap(),
+            transactions: vec![TxMessage::read(&mut tx.as_slice()).unwrap()],
+        };
+        assert!(profile.discover(&watch, &block));
+        assert_eq!(profile.receive_sources(Network::Testnet4)[0].limit, 40);
+        let script = profile
+            .receive_address(Network::Testnet4, 0, 39)
+            .unwrap()
+            .script_pubkey()
+            .into_bytes();
+        assert!(
+            profile.scripts(Network::Testnet4).unwrap().positions[&script].contains(&(0, 0, 39))
+        );
+        assert!(profile.receive_address(Network::Testnet4, 0, 40).is_err());
+    }
+
+    #[test]
+    fn receive_sources_reject_unsupported_shapes_and_disambiguate() {
+        let mut profile = profile_with(ACCOUNT.into());
+        assert!(profile.receive_sources(Network::Testnet4)[0].assumed_account);
+        let key = Xpriv::new_master(NetworkKind::Test, &[31; 32]).unwrap();
+        let other = Xpub::from_priv(&Secp256k1::new(), &key);
+        profile
+            .add(
+                WatchRequest {
+                    source: format!("wpkh([12345678/84h/1h/0h]{other}/<0;1>/*)"),
+                    label: "Pico".into(),
+                    start_height: None,
+                },
+                Network::Testnet4,
+            )
+            .unwrap();
+        let sources = profile.receive_sources(Network::Testnet4);
+        assert_eq!(
+            sources.iter().map(|s| s.entry_index).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_ne!(
+            profile.receive_address(Network::Testnet4, 0, 0).unwrap(),
+            profile.receive_address(Network::Testnet4, 1, 0).unwrap()
+        );
+        for source in [
+            format!("wpkh([12345678/49h/1h/0h]{ACCOUNT}/<0;1>/*)"),
+            format!("wpkh({ACCOUNT}/<1;0>/*)"),
+            format!("wpkh({ACCOUNT}/0/*)"),
+            format!("tr({ACCOUNT}/<0;1>/*)"),
+        ] {
+            let rejected = profile_with(source);
+            assert!(rejected.receive_sources(Network::Testnet4).is_empty());
+            assert!(rejected.receive_address(Network::Testnet4, 0, 0).is_err());
+        }
+        assert!(profile.receive_sources(Network::Regtest).is_empty());
+        profile.entries[0].limits.clear();
+        assert!(profile.receive_address(Network::Testnet4, 0, 0).is_err());
+    }
+
     #[test]
     fn imports_bitcoin_uri_and_persists_the_name_per_network() {
         let address = "bc1q4926xyyuvssxggh6smzvkgcu6qc0jgc4j0nr54";
@@ -353,11 +571,16 @@ mod tests {
             (Network::Regtest, "regtest", 300),
         ] {
             let mut profile = WatchProfile::default();
-            profile.add(WatchRequest {
-                source: descriptor.clone(),
-                label: label.into(),
-                start_height: Some(height),
-            }, network).unwrap();
+            profile
+                .add(
+                    WatchRequest {
+                        source: descriptor.clone(),
+                        label: label.into(),
+                        start_height: Some(height),
+                    },
+                    network,
+                )
+                .unwrap();
             profile.save(&path, network).unwrap();
         }
 
@@ -371,7 +594,12 @@ mod tests {
             assert_eq!(restored.start_height(), Some(height));
             assert_eq!(restored.scripts(network).unwrap().scripts.len(), 40);
         }
-        assert!(WatchProfile::load(&path, Network::Mainnet).unwrap().entries.is_empty());
+        assert!(
+            WatchProfile::load(&path, Network::Mainnet)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
     }
 
     #[test]
