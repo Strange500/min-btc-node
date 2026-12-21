@@ -293,6 +293,12 @@ fn receive_branch(
     if xpub.network != bitcoin::NetworkKind::Test {
         return Err("account key is not for testnet".into());
     }
+    // Serialized metadata is not proof of origin, but inconsistent account keys
+    // must not be presented as Pico-compatible.
+    if xpub.depth != 3 || xpub.child_number != (bitcoin::bip32::ChildNumber::Hardened { index: 0 })
+    {
+        return Err("expected a depth-3 account zero extended public key".into());
+    }
     let mut branches = descriptor.into_single_descriptors()?;
     if branches.len() != 2
         || entry.limits.len() != 2
@@ -492,7 +498,15 @@ mod tests {
         let mut profile = profile_with(ACCOUNT.into());
         assert!(profile.receive_sources(Network::Testnet4)[0].assumed_account);
         let key = Xpriv::new_master(NetworkKind::Test, &[31; 32]).unwrap();
-        let other = Xpub::from_priv(&Secp256k1::new(), &key);
+        let account = key
+            .derive_priv(
+                &Secp256k1::new(),
+                &"m/84h/1h/0h"
+                    .parse::<bitcoin::bip32::DerivationPath>()
+                    .unwrap(),
+            )
+            .unwrap();
+        let other = Xpub::from_priv(&Secp256k1::new(), &account);
         profile
             .add(
                 WatchRequest {
@@ -525,6 +539,50 @@ mod tests {
         assert!(profile.receive_sources(Network::Regtest).is_empty());
         profile.entries[0].limits.clear();
         assert!(profile.receive_address(Network::Testnet4, 0, 0).is_err());
+    }
+
+    #[test]
+    fn receive_rejects_inconsistent_account_key_metadata() {
+        let secp = Secp256k1::new();
+        let master = Xpriv::new_master(NetworkKind::Test, &[72; 32]).unwrap();
+        for path in [
+            "m",
+            "m/84h/1h",
+            "m/84h/1h/1h",
+            "m/84h/1h/0",
+            "m/84h/1h/0h/0",
+        ] {
+            let key = master
+                .derive_priv(
+                    &secp,
+                    &path.parse::<bitcoin::bip32::DerivationPath>().unwrap(),
+                )
+                .unwrap();
+            let xpub = Xpub::from_priv(&secp, &key);
+            for source in [
+                format!("wpkh([12345678/84h/1h/0h]{xpub}/<0;1>/*)"),
+                format!("wpkh({xpub}/<0;1>/*)"),
+            ] {
+                let profile = profile_with(source);
+                assert!(
+                    profile.receive_sources(Network::Testnet4).is_empty(),
+                    "{path}"
+                );
+                assert!(
+                    profile.receive_address(Network::Testnet4, 0, 0).is_err(),
+                    "{path}"
+                );
+            }
+        }
+        // The independent SLIP-0014 account vector is accepted without origin too.
+        let profile = profile_with(ACCOUNT.into());
+        assert_eq!(
+            profile
+                .receive_address(Network::Testnet4, 0, 0)
+                .unwrap()
+                .to_string(),
+            "tb1qkvwu9g3k2pdxewfqr7syz89r3gj557l3uuf9r9"
+        );
     }
 
     #[test]
