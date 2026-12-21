@@ -84,10 +84,17 @@ impl WatchForm {
                 } else {
                     self.fields[2].trim().parse::<u32>().ok().filter(|&n| n > 0)
                 };
-                if network != Some(primitives::network::Network::Testnet4) {
+                if !matches!(
+                    network,
+                    Some(
+                        primitives::network::Network::Testnet4
+                            | primitives::network::Network::Signet
+                            | primitives::network::Network::Regtest
+                    )
+                ) {
                     self.usb_message = Some((
-                        "Select Testnet4 before importing from Pico",
-                        "Sélectionne Testnet4 avant l’import Pico",
+                        "Select Testnet4, Signet or Regtest before importing from Pico",
+                        "Sélectionne Testnet4, Signet ou Regtest avant l’import Pico",
                     ));
                 } else if self.fields[3].trim().is_empty() || height.is_none() {
                     self.usb_message = Some((
@@ -250,6 +257,15 @@ impl WatchForm {
             lang.text("Pico USB port (optional)", "Port USB Pico (facultatif)"),
         ];
         let mut lines = Vec::new();
+        match state.network_kind {
+            Some(primitives::network::Network::Signet) => lines.push(Line::from(styled(
+                lang.text("Pico cannot attest the chain; select and verify Signet separately.", "Le Pico ne peut pas attester la chaîne ; sélectionne et vérifie Signet séparément."), GOLD,
+            ))),
+            Some(primitives::network::Network::Regtest) => lines.push(Line::from(styled(
+                lang.text("Current Pico firmware displays tb1, not regtest bcrt1; full address verification requires Pico regtest firmware.", "Le micrologiciel Pico actuel affiche tb1, pas bcrt1 regtest ; la vérification complète exige un micrologiciel Pico regtest."), GOLD,
+            ))),
+            _ => {}
+        }
         for (index, prompt) in prompts.iter().enumerate() {
             let value = self.fields[index].as_str();
             let color = if index == self.field { GOLD } else { MUTED };
@@ -350,19 +366,49 @@ mod tests {
     }
 
     #[test]
-    fn wrong_network_cannot_start_export() {
+    fn pico_export_network_gate() {
+        use primitives::network::Network;
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let mut form = WatchForm::default();
-        form.fields[3] = "/dev/example".into();
-        form.key(
-            KeyCode::F(7),
-            &sender,
-            Some(primitives::network::Network::Signet),
-        );
-        assert!(form.pending.is_none());
-        assert!(form.usb_message.is_some());
+        for network in [None, Some(Network::Mainnet)] {
+            let mut form = WatchForm::default();
+            form.fields[3] = "/dev/example".into();
+            form.key(KeyCode::F(7), &sender, network);
+            assert!(form.pending.is_none());
+            assert!(form.usb_message.unwrap().0.contains("Select Testnet4"));
+        }
+        for network in [Network::Testnet4, Network::Signet, Network::Regtest] {
+            let mut form = WatchForm::default();
+            form.key(KeyCode::F(7), &sender, Some(network));
+            assert!(form.pending.is_none());
+            assert!(form.usb_message.unwrap().0.contains("USB port"));
+        }
         assert!(receiver.try_recv().is_err());
     }
+    #[test]
+    fn import_renders_network_warnings() {
+        use primitives::network::Network;
+        use ratatui::{Terminal, backend::TestBackend};
+        for (network, expected) in [
+            (Network::Signet, "Pico cannot attest the chain"),
+            (Network::Regtest, "Current Pico firmware displays tb1"),
+        ] {
+            let state = TuiState {
+                network_kind: Some(network),
+                ..Default::default()
+            };
+            let form = WatchForm::default();
+            let mut terminal = Terminal::new(TestBackend::new(140, 16)).unwrap();
+            terminal
+                .draw(|frame| form.render(frame, frame.area(), &state))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let text: String = (0..16)
+                .flat_map(|y| (0..140).map(move |x| buffer[(x, y)].symbol()))
+                .collect();
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+
     #[test]
     fn cancel_drops_late_approval() {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
