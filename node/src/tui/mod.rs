@@ -219,7 +219,10 @@ impl Dashboard {
                 self.view = View::History;
             }
             KeyCode::Char('a' | 'A') => self.view = View::Watch,
-            KeyCode::Char('r' | 'R') => self.view = View::Receive,
+            KeyCode::Char('r' | 'R') => {
+                self.receive_form.reset_scroll();
+                self.view = View::Receive;
+            }
             KeyCode::Char('n' | 'N') => {
                 self.view = if self.view == View::Network {
                     View::History
@@ -874,6 +877,9 @@ pub async fn run_tui(
         let mut redraw = true;
         loop {
             if dashboard.watch_form.poll(&sender) {
+                redraw = true;
+            }
+            if dashboard.receive_form.poll() {
                 redraw = true;
             }
             if state_rx.has_changed().unwrap_or(false) {

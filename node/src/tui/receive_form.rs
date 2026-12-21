@@ -1,6 +1,9 @@
 use std::{
     io::Write,
     process::{Command, Stdio},
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+    time::{Duration, Instant},
 };
 
 use ratatui::{
@@ -18,6 +21,8 @@ pub(super) struct ReceiveForm {
     selected: Option<(usize, crate::watch_profile::WatchProfile)>,
     message: Option<(bool, String)>,
     scroll: u16,
+    scroll_limit: u16,
+    pending: Option<Receiver<Result<(), String>>>,
 }
 
 impl Default for ReceiveForm {
@@ -27,6 +32,8 @@ impl Default for ReceiveForm {
             selected: None,
             message: None,
             scroll: 0,
+            scroll_limit: 0,
+            pending: None,
         }
     }
 }
@@ -77,7 +84,7 @@ impl ReceiveForm {
     pub(super) fn key(&mut self, key: KeyCode, state: &TuiState) {
         match key {
             KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
-            KeyCode::Down => self.scroll = self.scroll.saturating_add(1).min(1000),
+            KeyCode::Down => self.scroll = self.scroll.saturating_add(1).min(self.scroll_limit),
             KeyCode::Tab => {
                 if let Some(network) = state.network_kind {
                     let sources = state.watch_profile.receive_sources(network);
@@ -89,34 +96,70 @@ impl ReceiveForm {
                     self.selected = next_source(&sources, previous)
                         .map(|index| (index, state.watch_profile.clone()));
                 }
-                self.message = None;
+                if self.pending.is_none() {
+                    self.message = None;
+                }
             }
             KeyCode::Char(c) if c.is_ascii_digit() && self.index.len() < 10 => {
                 self.index.push(c);
-                self.message = None;
+                if self.pending.is_none() {
+                    self.message = None;
+                }
             }
             KeyCode::Backspace => {
                 self.index.pop();
-                self.message = None;
+                if self.pending.is_none() {
+                    self.message = None;
+                }
             }
-            KeyCode::Char('c' | 'C') => {
-                self.message = Some(match self.address(state) {
-                    Ok((_, address)) => match copy_address(&address) {
-                        Ok(()) => (
-                            false,
-                            "Clipboard command succeeded for previous copy; verify pasted address"
-                                .into(),
-                        ),
-                        Err(error) => (true, format!("Clipboard failed: {error}")),
-                    },
-                    Err(error) => (true, error),
-                });
-            }
+            KeyCode::Char('c' | 'C') if self.pending.is_none() => match self.address(state) {
+                Ok((_, address)) => self.start_copy(address),
+                Err(error) => self.message = Some((true, error)),
+            },
             _ => {}
         }
     }
 
-    pub(super) fn render(&self, frame: &mut Frame, area: Rect, state: &TuiState) {
+    fn start_copy(&mut self, address: String) {
+        let (sender, receiver) = mpsc::channel();
+        match thread::Builder::new()
+            .name("clipboard".into())
+            .spawn(move || {
+                let _ = sender.send(copy_address(&address));
+            }) {
+            Ok(_) => {
+                self.pending = Some(receiver);
+                self.message = Some((false, "Clipboard copy pending".into()));
+            }
+            Err(error) => self.message = Some((true, format!("Clipboard failed: {error}"))),
+        }
+    }
+
+    pub(super) fn poll(&mut self) -> bool {
+        let Some(pending) = &self.pending else {
+            return false;
+        };
+        let result = match pending.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err("Clipboard worker stopped".into()),
+        };
+        self.pending = None;
+        self.message = Some(match result {
+            Ok(()) => (
+                false,
+                "Clipboard command succeeded for previous copy; verify pasted address".into(),
+            ),
+            Err(error) => (true, format!("Clipboard failed: {error}")),
+        });
+        true
+    }
+
+    pub(super) fn reset_scroll(&mut self) {
+        self.scroll = 0;
+    }
+
+    pub(super) fn render(&mut self, frame: &mut Frame, area: Rect, state: &TuiState) {
         let lang = state.language;
         let mut lines = vec![
             Line::from(styled(lang.text("Verify the full address and index on your unlocked Pico before use.", "Vérifiez l'adresse entière et l'index sur votre Pico déverrouillé avant utilisation."), GOLD)),
@@ -186,13 +229,16 @@ impl ReceiveForm {
                 if *error { GOLD } else { GREEN },
             )));
         }
-        frame.render_widget(
-            Paragraph::new(lines)
-                .block(panel(lang.text(" Receive ", " Recevoir ")))
-                .wrap(Wrap { trim: false })
-                .scroll((self.scroll, 0)),
-            area,
-        );
+        let paragraph = Paragraph::new(lines)
+            .block(panel(lang.text(" Receive ", " Recevoir ")))
+            .wrap(Wrap { trim: false });
+        let inner = area.width.saturating_sub(4);
+        let height = paragraph.line_count(inner);
+        self.scroll_limit = height
+            .saturating_sub(usize::from(area.height))
+            .min(u16::MAX as usize) as u16;
+        self.scroll = self.scroll.min(self.scroll_limit);
+        frame.render_widget(paragraph.scroll((self.scroll, 0)), area);
     }
 }
 
@@ -217,10 +263,14 @@ fn copy_address(address: &str) -> Result<(), String> {
     } else {
         return Err("No graphical clipboard available".into());
     };
-    copy_with(program, args, address)
+    copy_with(program, args, address, Duration::from_secs(3))
 }
 
-fn copy_with(program: &str, args: &[&str], address: &str) -> Result<(), String> {
+fn copy_with(program: &str, args: &[&str], address: &str, timeout: Duration) -> Result<(), String> {
+    // Addresses fit in an empty pipe, so this write cannot wait for the reader.
+    if address.len() > 128 {
+        return Err("Clipboard input too long".into());
+    }
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
@@ -228,17 +278,36 @@ fn copy_with(program: &str, args: &[&str], address: &str) -> Result<(), String> 
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
+    let started = Instant::now();
     let write = child
         .stdin
         .take()
-        .ok_or("Clipboard stdin unavailable")?
-        .write_all(address.as_bytes());
-    let status = child.wait().map_err(|e| e.to_string())?;
-    write.map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("clipboard command exited with {status}"))
+        .ok_or("Clipboard stdin unavailable")
+        .and_then(|mut input| {
+            input
+                .write_all(address.as_bytes())
+                .map_err(|_| "Clipboard write failed")
+        });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                write.map_err(str::to_owned)?;
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("clipboard command exited with {status}"))
+                };
+            }
+            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(10)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match result {
+                    Err(error) => error.to_string(),
+                    _ => "clipboard command timed out".into(),
+                });
+            }
+        }
     }
 }
 
@@ -248,9 +317,77 @@ mod tests {
 
     #[test]
     fn clipboard_exit_status_is_checked() {
-        assert!(copy_with("sh", &["-c", "cat >/dev/null"], "tb1-example").is_ok());
-        assert!(copy_with("sh", &["-c", "exit 1"], "tb1-example").is_err());
-        assert!(copy_with("no-such-clipboard-program", &[], "tb1-example").is_err());
+        let timeout = Duration::from_secs(1);
+        assert!(copy_with("sh", &["-c", "cat >/dev/null"], "tb1-example", timeout).is_ok());
+        assert!(copy_with("sh", &["-c", "exit 1"], "tb1-example", timeout).is_err());
+        assert!(copy_with("no-such-clipboard-program", &[], "tb1-example", timeout).is_err());
+    }
+
+    #[test]
+    fn hanging_clipboard_times_out() {
+        let started = Instant::now();
+        let result = copy_with(
+            "sh",
+            &["-c", "exec sleep 10"],
+            "tb1-example",
+            Duration::from_millis(100),
+        );
+        assert!(result.unwrap_err().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn pending_copy_does_not_block_input_and_reports_completion() {
+        let (sender, receiver) = mpsc::channel();
+        let mut form = ReceiveForm::default();
+        form.pending = Some(receiver);
+        form.message = Some((false, "pending".into()));
+        assert!(!form.poll());
+        form.key(KeyCode::Backspace, &TuiState::default());
+        assert!(form.index.is_empty());
+        assert!(form.message.as_ref().unwrap().1.contains("pending"));
+        sender.send(Ok(())).unwrap();
+        assert!(form.poll());
+        assert!(form.pending.is_none());
+        assert!(form.message.as_ref().unwrap().1.contains("succeeded"));
+    }
+
+    #[test]
+    fn small_terminal_scrolls_through_full_address_and_clamps() {
+        use crate::watch_profile::WatchRequest;
+        use ratatui::{Terminal, backend::TestBackend};
+        let network = primitives::network::Network::Testnet4;
+        let mut state = TuiState {
+            network_kind: Some(network),
+            ..Default::default()
+        };
+        state.watch_profile.add(WatchRequest {
+            source: "wpkh([5c9e228d/84h/1h/0h]tpubDCZB6sR48s4T5Cr8qHUYSZEFCQMMHRg8AoVKVmvcAP5bRw7ArDKeoNwKAJujV3xCPkBvXH5ejSgbgyN6kREmF7sMd41NdbuHa8n1DZNxSMg/<0;1>/*)".into(),
+            label: "Pico".into(), start_height: None,
+        }, network).unwrap();
+        let address = "tb1qkvwu9g3k2pdxewfqr7syz89r3gj557l3uuf9r9";
+        let mut found = String::new();
+        let mut form = ReceiveForm::default();
+        let mut terminal = Terminal::new(TestBackend::new(24, 8)).unwrap();
+        for _ in 0..100 {
+            terminal
+                .draw(|frame| form.render(frame, frame.area(), &state))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            for y in 1..7 {
+                let row: String = (2..22).map(|x| buf[(x, y)].symbol()).collect();
+                let row = row.trim();
+                if !row.is_empty() && address[found.len()..].starts_with(row) {
+                    found.push_str(row);
+                }
+            }
+            form.key(KeyCode::Down, &state);
+        }
+        assert_eq!(found, address);
+        assert_eq!(form.scroll, form.scroll_limit);
+        assert!(form.scroll_limit < 100);
+        form.reset_scroll();
+        assert_eq!(form.scroll, 0);
     }
 
     #[test]
