@@ -35,6 +35,7 @@ cargo run --release -- --address YOUR_BITCOIN_ADDRESS --lang fr
 | --- | --- |
 | ↑ / ↓ | Browse confirmed activity |
 | A | Open the watch list and add a source |
+| R | Show a tracked receive address |
 | Enter | Show the transaction amount, block, confirmations and transaction ID |
 | N | Show peers, filter support and recent network events |
 | Esc / Q | Return to the history / quit |
@@ -79,6 +80,19 @@ optional name and starting block, then press **F7**. The node checks the selecte
 port before requesting the descriptor. Approve the privacy prompt on the Pico,
 or press **Esc** to cancel. The imported descriptor covers receive and change
 addresses; compare a receive address with the Pico's screen before using it.
+
+Press **R** to show a receive address, type its index, and press **C** to request
+clipboard copying. The screen shows the source and tracked index range. If there
+are multiple eligible sources, press **Tab** to select one by entry number. The
+index may already have been used. Verify the full address and index on the
+unlocked Pico before receiving funds. A manually entered account public key is
+assumed to be an account-level BIP84 key. Clipboard copying requires `wl-copy` on
+Wayland or `xclip` on X11 in the host `PATH`, including when using `nix run`.
+Command success does not independently verify clipboard contents.
+
+On Linux, your user needs access to the selected Pico protocol serial device.
+Configure device permissions using your distribution's serial-device group or
+udev rules, then reconnect or sign in again as required by that configuration.
 
 Testnet4, testnet3 and signet share testnet address and extended-key encodings.
 The descriptor itself does not identify a chain. Select testnet4 explicitly
