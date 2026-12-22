@@ -8,7 +8,7 @@ edition = "2024"
 tokio = { version = "1.37", features = ["net", "rt-multi-thread", "macros", "time", "io-util", "sync"] }
 
 # Hashage cryptographique (le protocole Bitcoin utilise beaucoup le double SHA-256)
-ratatui = "0.30.2"
+ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 clap = { version = "4.6.1", features = ["derive"] }
 primitives = { version = "0.1.0", path = "../primitives" }
 bitcoin = "0.32.2"

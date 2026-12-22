@@ -1,3 +1,4 @@
+mod receive_form;
 mod watch_form;
 
 use std::{
@@ -70,6 +71,7 @@ pub struct TuiState {
     pub connected_peers: Vec<(usize, String, String)>,
     pub logs: Vec<String>,
     pub watched_sources: Vec<String>,
+    pub watch_profile: crate::watch_profile::WatchProfile,
     pub watch_message: Option<(bool, String)>,
     pub watch_blocked: bool,
     pub reorg_recovery: bool,
@@ -180,6 +182,7 @@ enum View {
     Transaction(WalletActivity),
     Network,
     Watch,
+    Receive,
 }
 
 #[derive(Default)]
@@ -189,6 +192,7 @@ struct Dashboard {
     panel_scroll: u16,
     panel_scroll_limit: u16,
     watch_form: WatchForm,
+    receive_form: receive_form::ReceiveForm,
 }
 
 impl Dashboard {
@@ -202,6 +206,10 @@ impl Dashboard {
             self.watch_form.key(key, sender, state.network_kind);
             return true;
         }
+        if self.view == View::Receive && key != KeyCode::Esc {
+            self.receive_form.key(key, state);
+            return true;
+        }
         match key {
             KeyCode::Char('q' | 'Q') => return false,
             KeyCode::Esc => {
@@ -211,6 +219,10 @@ impl Dashboard {
                 self.view = View::History;
             }
             KeyCode::Char('a' | 'A') => self.view = View::Watch,
+            KeyCode::Char('r' | 'R') => {
+                self.receive_form.reset_scroll();
+                self.view = View::Receive;
+            }
             KeyCode::Char('n' | 'N') => {
                 self.view = if self.view == View::Network {
                     View::History
@@ -258,7 +270,7 @@ impl Dashboard {
         let area = area.inner(ratatui::layout::Margin::new(margin, 0));
         let wide = area.width >= 74;
         let short = area.height < 23;
-        let summary_height = if self.view == View::Watch {
+        let summary_height = if matches!(self.view, View::Watch | View::Receive) {
             0
         } else if wide {
             5
@@ -270,7 +282,11 @@ impl Dashboard {
         let [header, summary, progress, history, footer] = Layout::vertical([
             Constraint::Length(if short { 1 } else { 2 }),
             Constraint::Length(summary_height),
-            Constraint::Length(if self.view == View::Watch { 0 } else { 4 }),
+            Constraint::Length(if matches!(self.view, View::Watch | View::Receive) {
+                0
+            } else {
+                4
+            }),
             Constraint::Min(2),
             Constraint::Length(1),
         ])
@@ -284,12 +300,13 @@ impl Dashboard {
             ])),
             header,
         );
-        if self.view != View::Watch {
+        if !matches!(self.view, View::Watch | View::Receive) {
             render_summary(frame, summary, state, wide, short);
             render_status(frame, progress, state);
         }
         match &self.view {
             View::Watch => self.watch_form.render(frame, history, state),
+            View::Receive => self.receive_form.render(frame, history, state),
             View::History => self.render_history(frame, history, state),
             View::Transaction(activity) => {
                 let (title, lines) = transaction_details(activity, state);
@@ -307,17 +324,21 @@ impl Dashboard {
             }
         }
         let shortcuts = match self.view {
+            View::Receive => lang.text(
+                "Tab Source  0-9 Index  Backspace  ↑↓ Scroll  C Copy  Esc Back",
+                "Tab Source  0-9 Index  Retour arrière  ↑↓ Défiler  C Copier  Échap",
+            ),
             View::Watch => lang.text(
-                "Tab Field  Enter Save  F5 Ports  F6 Select  F7 Pico  Esc Back",
-                "Tab Champ  Entrée Sauver  F5 Ports  F6 Choisir  F7 Pico  Échap",
+                "F7 Pico PgUp/Dn Scroll  Tab Field  Enter Save  F5 Ports  F6 Select  Esc Back",
+                "F7 Pico PgPr/Sv Défiler  Tab Champ  Entrée Sauver  F5 Ports  F6 Choisir  Échap",
             ),
             View::History if wide => lang.text(
-                "↑↓ Browse   Enter Details   A Watch   N Network   Q Quit",
-                "↑↓ Parcourir   Entrée Détails   A Suivi   N Réseau   Q Quitter",
+                "↑↓ Browse   Enter Details   A Watch   R Receive   N Network   Q Quit",
+                "↑↓ Parcourir   Entrée Détails   A Suivi   R Recevoir   N Réseau   Q Quitter",
             ),
             View::History => lang.text(
-                "↑↓ Enter   A Watch   N Net   Q Quit",
-                "↑↓ Entrée   A Suivi   N Réseau   Q Quit",
+                "↑↓ Enter   A Watch   R Receive   N Net   Q Quit",
+                "↑↓ Entrée   A Suivi   R Recevoir   N Réseau   Q Quit",
             ),
             _ if wide => lang.text(
                 "Esc Back   ↑↓ Scroll   A Watch   N Network   Q Quit",
@@ -856,6 +877,9 @@ pub async fn run_tui(
         let mut redraw = true;
         loop {
             if dashboard.watch_form.poll(&sender) {
+                redraw = true;
+            }
+            if dashboard.receive_form.poll() {
                 redraw = true;
             }
             if state_rx.has_changed().unwrap_or(false) {

@@ -35,6 +35,7 @@ cargo run --release -- --address YOUR_BITCOIN_ADDRESS --lang fr
 | --- | --- |
 | ↑ / ↓ | Browse confirmed activity |
 | A | Open the watch list and add a source |
+| R | Show a tracked receive address |
 | Enter | Show the transaction amount, block, confirmations and transaction ID |
 | N | Show peers, filter support and recent network events |
 | Esc / Q | Return to the history / quit |
@@ -63,9 +64,9 @@ The dashboard reports payments first seen after startup when their blocks
 have been checked and applied. It also rings the terminal bell if enabled in
 your terminal. Pass `--no-bell` for visual notifications only.
 
-## Watch a Pico Ledger on testnet4
+## Watch a Pico Ledger on testnet4, signet or regtest
 
-Run the node in a separate working directory for testnet4:
+Run the node in a separate working directory for each network. For example, for testnet4:
 
 ```bash
 nix run /path/to/min-btc-node -- --network testnet4
@@ -78,12 +79,32 @@ The Pico exposes two serial interfaces, and their names can vary. Enter an
 optional name and starting block, then press **F7**. The node checks the selected
 port before requesting the descriptor. Approve the privacy prompt on the Pico,
 or press **Esc** to cancel. The imported descriptor covers receive and change
-addresses; compare a receive address with the Pico's screen before using it.
+addresses.
 
-Testnet4, testnet3 and signet share testnet address and extended-key encodings.
-The descriptor itself does not identify a chain. Select testnet4 explicitly
-and keep network data in separate working directories. The descriptor contains
-no private keys, but reveals the wallet's addresses and transaction history.
+Press **R** to show a receive address, type its index, and press **C** to request
+clipboard copying. The screen shows the source and tracked index range. If there
+are multiple eligible sources, press **Tab** to select one by entry number. The
+index may already have been used. With a matching Pico network mode, verify the
+full address and index on the unlocked Pico before receiving funds. Regtest
+addresses begin with `bcrt1`; Pico firmware without an explicit regtest mode
+shows `tb1` instead, so full-address verification is unavailable in that mode.
+Use Pico firmware with an explicit regtest mode that displays `bcrt1` for
+full-address verification on regtest. A manually entered account public key is
+assumed to be an account-level BIP84 key. Clipboard copying requires `wl-copy` on
+Wayland or `xclip` on X11 in the host `PATH`, including when using `nix run`.
+Command success does not independently verify clipboard contents.
+
+On Linux, your user needs access to the selected Pico protocol serial device.
+Configure device permissions using your distribution's serial-device group or
+udev rules, then reconnect or sign in again as required by that configuration.
+
+Select `--network testnet4`, `--network signet` or `--network regtest`
+explicitly. Testnet4, testnet3 and signet share testnet address and extended-key
+encodings; regtest uses testnet extended keys but its own address prefix. The
+Pico descriptor does not identify a chain, and the Pico cannot attest which
+chain the node follows. Keep network data in separate working directories.
+The descriptor contains no private keys, but reveals the wallet's addresses and
+transaction history.
 
 ## Follow real payments on mainnet
 
