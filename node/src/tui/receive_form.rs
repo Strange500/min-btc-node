@@ -161,11 +161,33 @@ impl ReceiveForm {
 
     pub(super) fn render(&mut self, frame: &mut Frame, area: Rect, state: &TuiState) {
         let lang = state.language;
-        let mut lines = vec![
-            Line::from(styled(lang.text("Verify the full address and index on your unlocked Pico before use.", "Vérifiez l'adresse entière et l'index sur votre Pico déverrouillé avant utilisation."), GOLD)),
-            Line::from(styled(lang.text("An index may already have been used.", "Un index peut déjà avoir été utilisé."), GOLD)),
-            Line::from(styled(format!("{}: {}", lang.text("Receive index", "Index de réception"), self.index), TEXT)),
-        ];
+        let mut lines = Vec::new();
+        match state.network_kind {
+            Some(primitives::network::Network::Regtest) => {
+                lines.push(Line::from(styled(lang.text("Pico firmware without regtest mode shows tb1, not bcrt1.", "Sans mode regtest, le Pico affiche tb1 et non bcrt1."), GOLD)));
+                lines.push(Line::from(styled(lang.text("Before use, match the full bcrt1 address and index on your unlocked Pico.", "Avant utilisation, comparez l'adresse bcrt1 complète et l'index sur votre Pico déverrouillé."), GOLD)));
+            }
+            Some(primitives::network::Network::Signet) => {
+                lines.push(Line::from(styled(lang.text("Verify the full address and index on your unlocked Pico before use.", "Vérifiez l'adresse entière et l'index sur votre Pico déverrouillé avant utilisation."), GOLD)));
+                lines.push(Line::from(styled(lang.text("Pico cannot attest the chain; select and verify Signet separately.", "Le Pico ne peut pas attester la chaîne ; sélectionnez et vérifiez Signet séparément."), GOLD)));
+            }
+            _ => lines.push(Line::from(styled(lang.text("Verify the full address and index on your unlocked Pico before use.", "Vérifiez l'adresse entière et l'index sur votre Pico déverrouillé avant utilisation."), GOLD))),
+        }
+        lines.push(Line::from(styled(
+            lang.text(
+                "An index may already have been used.",
+                "Un index peut déjà avoir été utilisé.",
+            ),
+            GOLD,
+        )));
+        lines.push(Line::from(styled(
+            format!(
+                "{}: {}",
+                lang.text("Receive index", "Index de réception"),
+                self.index
+            ),
+            TEXT,
+        )));
         match self.address(state) {
             Ok((source, address)) => {
                 lines.push(Line::from(styled(
@@ -350,6 +372,60 @@ mod tests {
         assert!(form.poll());
         assert!(form.pending.is_none());
         assert!(form.message.as_ref().unwrap().1.contains("succeeded"));
+    }
+
+    #[test]
+    fn network_verification_limits_are_rendered() {
+        use primitives::network::Network;
+        use ratatui::{Terminal, backend::TestBackend};
+        for (network, expected) in [
+            (Network::Signet, "Pico cannot attest the chain"),
+            (Network::Regtest, "Pico firmware without regtest mode"),
+        ] {
+            let state = TuiState {
+                network_kind: Some(network),
+                ..Default::default()
+            };
+            let mut form = ReceiveForm::default();
+            let mut terminal = Terminal::new(TestBackend::new(140, 16)).unwrap();
+            terminal
+                .draw(|frame| form.render(frame, frame.area(), &state))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let text: String = (0..16)
+                .flat_map(|y| (0..140).map(move |x| buffer[(x, y)].symbol()))
+                .collect();
+            assert!(text.contains(expected), "{text}");
+            if network == Network::Regtest {
+                assert!(text.contains("match the full bcrt1 address and index"));
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_receive_uses_selected_test_network() {
+        use crate::watch_profile::WatchRequest;
+        use primitives::network::Network;
+        for (network, prefix) in [(Network::Signet, "tb1"), (Network::Regtest, "bcrt1")] {
+            let mut state = TuiState {
+                network_kind: Some(network),
+                ..Default::default()
+            };
+            state.watch_profile.add(WatchRequest {
+                source: "wpkh([5c9e228d/84h/1h/0h]tpubDCZB6sR48s4T5Cr8qHUYSZEFCQMMHRg8AoVKVmvcAP5bRw7ArDKeoNwKAJujV3xCPkBvXH5ejSgbgyN6kREmF7sMd41NdbuHa8n1DZNxSMg/<0;1>/*)".into(),
+                label: "Pico".into(), start_height: None,
+            }, network).unwrap();
+            let mut form = ReceiveForm::default();
+            let first = form.address(&state).unwrap().1;
+            assert!(first.starts_with(prefix));
+            form.key(KeyCode::Backspace, &state);
+            form.key(KeyCode::Char('1'), &state);
+            let second = form.address(&state).unwrap().1;
+            assert!(second.starts_with(prefix));
+            assert_ne!(first, second);
+            form.index = "20".into();
+            assert!(form.address(&state).is_err());
+        }
     }
 
     #[test]

@@ -263,8 +263,8 @@ fn receive_branch(
     entry: &WatchEntry,
     network: Network,
 ) -> Result<(Descriptor<DescriptorPublicKey>, bool), WatchError> {
-    if network != Network::Testnet4 || !entry.descriptor {
-        return Err("receive requires a testnet4 account descriptor".into());
+    if network == Network::Mainnet || !entry.descriptor {
+        return Err("receive requires a test-network account descriptor".into());
     }
     let descriptor = parse_descriptor(&entry.source, network)?;
     let canonical = descriptor.to_string();
@@ -462,7 +462,7 @@ mod tests {
                 .receive_address(Network::Testnet4, 0, u32::MAX)
                 .is_err()
         );
-        assert!(profile.receive_address(Network::Signet, 0, 0).is_err());
+        assert!(profile.receive_address(Network::Mainnet, 0, 0).is_err());
         assert!(profile.receive_address(Network::Testnet4, 1, 0).is_err());
         let script = profile
             .receive_address(Network::Testnet4, 0, 19)
@@ -491,6 +491,112 @@ mod tests {
             profile.scripts(Network::Testnet4).unwrap().positions[&script].contains(&(0, 0, 39))
         );
         assert!(profile.receive_address(Network::Testnet4, 0, 40).is_err());
+    }
+
+    #[test]
+    fn pico_receive_networks_and_tracking() {
+        for network in [Network::Testnet4, Network::Signet, Network::Regtest] {
+            for source in [
+                format!("wpkh([5c9e228d/84h/1h/0h]{ACCOUNT}/<0;1>/*)"),
+                ACCOUNT.to_owned(),
+            ] {
+                let mut profile = WatchProfile::default();
+                profile
+                    .add(
+                        WatchRequest {
+                            label: "Pico".into(),
+                            source,
+                            start_height: None,
+                        },
+                        network,
+                    )
+                    .unwrap();
+                assert_eq!(profile.receive_sources(network).len(), 1);
+                assert_eq!(profile.receive_sources(network)[0].limit, 20);
+                let first = profile.receive_address(network, 0, 0).unwrap();
+                assert!(
+                    first
+                        .to_string()
+                        .starts_with(if network == Network::Regtest {
+                            "bcrt1"
+                        } else {
+                            "tb1"
+                        })
+                );
+                let expected = Address::from_str("tb1qkvwu9g3k2pdxewfqr7syz89r3gj557l3uuf9r9")
+                    .unwrap()
+                    .require_network(BitcoinNetwork::Testnet4)
+                    .unwrap();
+                assert_eq!(first.script_pubkey(), expected.script_pubkey());
+                if network != Network::Regtest {
+                    assert_eq!(first.to_string(), expected.to_string());
+                }
+                let watch = profile.scripts(network).unwrap();
+                for index in 0..20 {
+                    let script = profile
+                        .receive_address(network, 0, index)
+                        .unwrap()
+                        .script_pubkey()
+                        .into_bytes();
+                    assert!(watch.positions[&script].contains(&(0, 0, index)));
+                }
+                assert!(profile.receive_address(network, 0, 20).is_err());
+                assert!(profile.receive_address(network, 0, u32::MAX).is_err());
+                assert!(profile.receive_sources(Network::Mainnet).is_empty());
+                assert!(profile.receive_address(Network::Mainnet, 0, 0).is_err());
+                let output = profile
+                    .receive_address(network, 0, 19)
+                    .unwrap()
+                    .script_pubkey()
+                    .into_bytes();
+                let mut tx = vec![1, 0, 0, 0, 1];
+                tx.extend([0; 36]);
+                tx.extend([0, 0xff, 0xff, 0xff, 0xff, 1]);
+                tx.extend(50_000u64.to_le_bytes());
+                tx.push(output.len() as u8);
+                tx.extend(output);
+                tx.extend([0; 4]);
+                let block = BlockMessage {
+                    header: BlockHeader::read_from_disk(&mut [0u8; 80].as_slice()).unwrap(),
+                    transactions: vec![TxMessage::read(&mut tx.as_slice()).unwrap()],
+                };
+                assert!(profile.discover(&watch, &block));
+                assert_eq!(profile.receive_sources(network)[0].limit, 40);
+                let script = profile
+                    .receive_address(network, 0, 39)
+                    .unwrap()
+                    .script_pubkey()
+                    .into_bytes();
+                assert!(profile.scripts(network).unwrap().positions[&script].contains(&(0, 0, 39)));
+                assert!(profile.receive_address(network, 0, 40).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn pico_descriptor_semantics_apply_on_all_test_networks() {
+        for network in [Network::Testnet4, Network::Signet, Network::Regtest] {
+            for source in [
+                format!("wpkh([12345678/49h/1h/0h]{ACCOUNT}/<0;1>/*)"),
+                format!("wpkh({ACCOUNT}/<1;0>/*)"),
+                format!("wpkh({ACCOUNT}/0/*)"),
+                format!("tr({ACCOUNT}/<0;1>/*)"),
+            ] {
+                let mut profile = WatchProfile::default();
+                profile
+                    .add(
+                        WatchRequest {
+                            label: String::new(),
+                            source,
+                            start_height: None,
+                        },
+                        network,
+                    )
+                    .unwrap();
+                assert!(profile.receive_sources(network).is_empty());
+                assert!(profile.receive_address(network, 0, 0).is_err());
+            }
+        }
     }
 
     #[test]
@@ -536,7 +642,7 @@ mod tests {
             assert!(rejected.receive_sources(Network::Testnet4).is_empty());
             assert!(rejected.receive_address(Network::Testnet4, 0, 0).is_err());
         }
-        assert!(profile.receive_sources(Network::Regtest).is_empty());
+        assert!(profile.receive_sources(Network::Mainnet).is_empty());
         profile.entries[0].limits.clear();
         assert!(profile.receive_address(Network::Testnet4, 0, 0).is_err());
     }
