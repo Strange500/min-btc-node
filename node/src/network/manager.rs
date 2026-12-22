@@ -88,8 +88,10 @@ impl PeerManager {
     ) -> Self {
         let tui_state = TuiState {
             language,
+            network_kind: Some(network),
             network: match network {
                 Network::Mainnet => "Mainnet",
+                Network::Testnet4 => "Testnet4",
                 Network::Signet => "Signet",
                 Network::Regtest => "Regtest",
             },
@@ -130,6 +132,7 @@ impl PeerManager {
 
     pub fn with_watch_profile(mut self, profile: WatchProfile, watch: WatchScripts) -> Self {
         self.tui_state.watched_sources = profile.labels(self.tui_state.language);
+        self.tui_state.watch_profile = profile.clone();
         self.tui_state.required_filter_peers = self.filter_quorum();
         self.profile = profile;
         self.watch = Some(watch);
@@ -481,6 +484,7 @@ impl PeerManager {
             || self.scan_from_height != height;
         profile.save(Path::new(SCAN_DB), self.network)?;
         self.tui_state.watched_sources = profile.labels(self.tui_state.language);
+        self.tui_state.watch_profile = profile.clone();
         self.profile = profile;
         if restart {
             self.tracked_scripts.clone_from(&watch.scripts);
@@ -1106,6 +1110,13 @@ mod tests {
                 };
             }
         }
+    }
+
+    #[test]
+    fn testnet4_requires_two_filter_peers() {
+        let mut manager = scan_manager(1, 1, vec![vec![0x51]], 3);
+        manager.network = Network::Testnet4;
+        assert_eq!(manager.filter_quorum(), 2);
     }
 
     #[test]

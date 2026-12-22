@@ -252,5 +252,6 @@ mod tests {
         assert_ne!(base, open(Network::Regtest, &[vec![1]], 1));
         assert_ne!(base, open(Network::Regtest, &[vec![1], vec![2]], 2));
         assert_ne!(base, open(Network::Signet, &[vec![1], vec![2]], 1));
+        assert_ne!(open(Network::Testnet4, &[vec![1], vec![2]], 1), open(Network::Signet, &[vec![1], vec![2]], 1));
     }
 }
